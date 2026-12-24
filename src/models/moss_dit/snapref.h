@@ -45,13 +45,17 @@ class SnapAdapter {
 };
 
 struct SnapRef {
+  struct Rotation { float cos[16], sin[16]; };
   explicit SnapRef(const SnapAdapter& source) : adapter(source) {}
   static std::size_t cache_bytes(std::int64_t tokens, bool negative);
   void prepare(runtime::DeviceArena& arena, const RefKv& keys_values, int positive_length, int negative_length,
                bool rotate_negative, const std::atomic<bool>* cancel, cudaStream_t stream);
+  // The returned keys are consumed on this stream before the next CFG row or layer reuses the buffer.
+  Tensor keys(const Tensor& layer_kv, bool negative, cudaStream_t stream) const;
   const SnapAdapter& adapter;
   RefKv cache;
-  Tensor negative_keys, lam, cu_k;
+  Tensor key_scratch, lam, cu_k;
+  Rotation positive_rotation{}, negative_rotation{};
   std::array<SnapLayer, kLayers> draw;
   float strength = 1.0f, fidelity = 1.0f;
 };

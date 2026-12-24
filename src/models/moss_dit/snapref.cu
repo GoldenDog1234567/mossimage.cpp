@@ -81,39 +81,35 @@ __global__ void add_read(bf16* attn, bf16* read, const float* lam, float strengt
   read[i] = __float2bfloat16_rn(scaled);
 }
 
-struct Rotation { double cos[16], sin[16]; };
-
-Rotation key_rotation(int len) {
-  Rotation r{};
+SnapRef::Rotation key_rotation(int len) {
+  SnapRef::Rotation r{};
   for (int p = 0; p < 16; ++p) {
     const double phase = len * std::pow(10000.0, -static_cast<double>(p) / 16);
-    r.cos[p] = std::cos(phase);
-    r.sin[p] = std::sin(phase);
+    r.cos[p] = static_cast<float>(std::cos(phase));
+    r.sin[p] = static_cast<float>(std::sin(phase));
   }
   return r;
 }
 
-__global__ void rotate(bf16* kv, bf16* extra, std::int64_t n, Rotation pos, Rotation neg) {
+// Without scratch, rotate the interleaved keys in place once. With two CFG positions, leave the original
+// keys untouched and emit one contiguous layer at a time, always rounding from the same f=0 input.
+__global__ void rotate(bf16* kv, bf16* scratch, std::int64_t n, SnapRef::Rotation rotation) {
   const auto i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= n) return;
   const auto token = i / (kHeads * 64);
   const int h = i / 64 % kHeads, p = i % 64;
   const auto col = h * kHeadDim + p;
-  bf16* key = kv + token * 2 * kDim + col;
-  const float a = __bfloat162float(key[0]), b = __bfloat162float(key[64]);
+  bf16* src = kv + token * 2 * kDim + col;
+  bf16* dst = scratch != nullptr ? scratch + token * kDim + col : src;
   if (p >= 16 && p < 32) {
+    const float a = __bfloat162float(src[0]), b = __bfloat162float(src[64]);
     const int j = p - 16;
-    const float pc = static_cast<float>(pos.cos[j]), ps = static_cast<float>(pos.sin[j]);
-    key[0] = __float2bfloat16_rn(__fsub_rn(__fmul_rn(a, pc), __fmul_rn(b, ps)));
-    key[64] = __float2bfloat16_rn(__fadd_rn(__fmul_rn(a, ps), __fmul_rn(b, pc)));
-    if (extra != nullptr) {
-      const float nc = static_cast<float>(neg.cos[j]), ns = static_cast<float>(neg.sin[j]);
-      extra[token * kDim + col] = __float2bfloat16_rn(__fsub_rn(__fmul_rn(a, nc), __fmul_rn(b, ns)));
-      extra[token * kDim + col + 64] = __float2bfloat16_rn(__fadd_rn(__fmul_rn(a, ns), __fmul_rn(b, nc)));
-    }
-  } else if (extra != nullptr) {
-    extra[token * kDim + col] = key[0];
-    extra[token * kDim + col + 64] = key[64];
+    const float c = rotation.cos[j], s = rotation.sin[j];
+    dst[0] = __float2bfloat16_rn(__fsub_rn(__fmul_rn(a, c), __fmul_rn(b, s)));
+    dst[64] = __float2bfloat16_rn(__fadd_rn(__fmul_rn(a, s), __fmul_rn(b, c)));
+  } else if (scratch != nullptr) {
+    dst[0] = src[0];
+    dst[64] = src[64];
   }
 }
 
@@ -207,7 +203,7 @@ std::size_t SnapAdapter::read_bytes() const { return bank_bytes(rank_, true); }
 
 std::size_t SnapRef::cache_bytes(std::int64_t tokens, bool negative) {
   const auto kv = MossDit::reference_cache_bytes(tokens);
-  return kv + (negative ? kv / 2 : 0);
+  return kv + (negative ? kv / (2 * kLayers) : 0);
 }
 
 Tensor SnapAdapter::upload_lam(runtime::DeviceArena& arena, cudaStream_t stream) const {
@@ -256,24 +252,40 @@ SnapLayer SnapAdapter::upload(int layer, bool prefill, void* buffer, void* stagi
 }
 
 SnapWork::SnapWork(runtime::DeviceArena& a, std::int64_t n, int rank, bool prefill)
-    : codes(a.alloc_tensor(mi::DType::kI8, {n, kFfnDim + kFfnDim / 2})), scales(a.alloc_tensor(mi::DType::kF32, {n})),
+    : scales(a.alloc_tensor(mi::DType::kF32, {n})),
       intermediate(a.alloc_tensor(mi::DType::kBF16, {n, rank})),
-      delta(a.alloc_tensor(mi::DType::kBF16, {n, prefill ? 2 * kFfnDim : kDim})),
-      query(prefill ? Tensor{} : a.alloc_tensor(mi::DType::kBF16, {n, kDim})),
       extra(prefill ? Tensor{} : a.alloc_tensor(mi::DType::kBF16, {n, kDim})),
-      cu_q(prefill ? Tensor{} : a.alloc_tensor(mi::DType::kI32, {2})) {}
+      cu_q(prefill ? Tensor{} : a.alloc_tensor(mi::DType::kI32, {2})) {
+  // Base projections consume the codes before the adapter writes delta. On draw the adapted query is also
+  // finished before the next base projection (O); only its reference read in `extra` must survive that GEMM.
+  static_assert(kFfnDim + kFfnDim / 2 <= 2 * kDim * sizeof(bf16));
+  const Tensor scratch = a.alloc_tensor(mi::DType::kBF16, {2 * n, prefill ? kFfnDim : kDim});
+  codes = Tensor::view(scratch.data, mi::DType::kI8, Device::kCUDA, {n, kFfnDim + kFfnDim / 2});
+  delta = prefill ? scratch.reshaped({n, 2 * kFfnDim}) : scratch.slice0(0, n);
+  if (!prefill) query = scratch.slice0(n, 2 * n);
+}
 
 std::size_t SnapWork::bytes(std::int64_t tokens, int rank, bool prefill) {
   const auto n = static_cast<std::size_t>(tokens);
   const auto bf = [&](std::size_t c) { return align_up(n * c * sizeof(bf16)); };
-  return bf(rank) + bf(prefill ? 2 * kFfnDim : kDim) + align_up(n * (kFfnDim + kFfnDim / 2)) +
-         align_up(n * sizeof(float)) + (prefill ? 0 : 2 * bf(kDim) + align_up(2 * sizeof(int)));
+  return bf(rank) + bf(prefill ? 2 * kFfnDim : 2 * kDim) + align_up(n * sizeof(float)) +
+         (prefill ? 0 : bf(kDim) + align_up(2 * sizeof(int)));
 }
 
 void SnapRef::prepare(runtime::DeviceArena& arena, const RefKv& keys_values, int pos, int neg, bool rotate_negative,
                       const std::atomic<bool>* cancel, cudaStream_t stream) {
   cache = keys_values;
-  if (rotate_negative) negative_keys = arena.alloc_tensor(mi::DType::kBF16, {kLayers, cache.tokens(), kDim});
+  positive_rotation = key_rotation(pos);
+  if (rotate_negative) {
+    negative_rotation = key_rotation(neg);
+    key_scratch = arena.alloc_tensor(mi::DType::kBF16, {cache.tokens(), kDim});
+  } else {
+    key_scratch = {};
+    const auto n = kLayers * cache.tokens() * kHeads * 64;
+    rotate<<<static_cast<unsigned>((n + kThreads - 1) / kThreads), kThreads, 0, stream>>>(
+        cache.kv.ptr<bf16>(), nullptr, n, positive_rotation);
+    MI_CUDA_CHECK_LAUNCH();
+  }
   void* draw_buffer = arena.alloc_stack(adapter.draw_bytes());
   cu_k = arena.alloc_tensor(mi::DType::kI32, {2});
   lam = adapter.upload_lam(arena, stream);
@@ -281,15 +293,19 @@ void SnapRef::prepare(runtime::DeviceArena& arena, const RefKv& keys_values, int
   void* staging = arena.alloc_stack(align_up(adapter.staging_bytes()));
   const std::int32_t cu[] = {0, static_cast<std::int32_t>(cache.tokens())};
   write_params(cu_k.data, cu, sizeof(cu), stream);
-  // Both CFG banks are rotated from the original f=0 keys; the values are shared.
-  const auto n = kLayers * cache.tokens() * kHeads * 64;
-  rotate<<<static_cast<unsigned>((n + kThreads - 1) / kThreads), kThreads, 0, stream>>>(
-      cache.kv.ptr<bf16>(), static_cast<bf16*>(negative_keys.data), n, key_rotation(pos), key_rotation(neg));
-  MI_CUDA_CHECK_LAUNCH();
   for (int bi = 0; bi < kLayers; ++bi) {
     if (cancel != nullptr && cancel->load()) throw Cancelled();
     draw[bi] = adapter.upload(bi, false, draw_buffer, staging, stream);
   }
+}
+
+Tensor SnapRef::keys(const Tensor& layer_kv, bool negative, cudaStream_t stream) const {
+  if (key_scratch.data == nullptr) return layer_kv;
+  const auto n = cache.tokens() * kHeads * 64;
+  rotate<<<static_cast<unsigned>((n + kThreads - 1) / kThreads), kThreads, 0, stream>>>(
+      layer_kv.ptr<bf16>(), key_scratch.ptr<bf16>(), n, negative ? negative_rotation : positive_rotation);
+  MI_CUDA_CHECK_LAUNCH();
+  return key_scratch;
 }
 
 void snap_add_projection(const Tensor& out, const Tensor& base, const Tensor& delta, float scale, cudaStream_t stream) {

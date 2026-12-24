@@ -12,6 +12,7 @@
 
 #include "kernels/attention/flash_attention.h"
 #include "kernels/attention_q8/attention_q8.h"
+#include "kernels/sm60/sm60.h"
 #include "kernels/sm75/sm75.h"
 #include "kernels/basic/elementwise.h"
 #include "kernels/basic/norm.h"
@@ -141,6 +142,17 @@ bool int4_mma_native() {
   return int4_mma_native(major, minor);
 }
 
+bool int4_packed_dp4a() {
+#if MOSSINFER_HAVE_SM60
+  int device = 0, minor = 0;
+  return kernels::sm60::pascal() && cudaGetDevice(&device) == cudaSuccess &&
+         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess &&
+         (minor == 1 || minor == 2);
+#else
+  return false;
+#endif
+}
+
 const char* attention_mode_name(AttentionMode m) {
   switch (m) {
     case AttentionMode::kExact: return "exact";
@@ -219,7 +231,7 @@ void run_block_quant(const BlockTensors& w, const QuantBlockBuffers& qa, const B
        qa.lora_t.dim(1) < qa.lora->max_rank() || qa.lora_workspace_bytes < lora::t_workspace_bytes(l, qa.lora->max_rank()))) {
     throw std::invalid_argument("mi::moss_dit::run_block_quant: LoRA buffers do not match the side branches");
   }
-  // INT4 sites that run the INT8 GEMMs on unpacked operands: every INT4 site on a GPU without INT4 MMA
+  // INT4 sites that run the INT8 GEMMs on unpacked operands: every INT4 site without a packed path
   // (qa.int4_via_int8), else those with a LoRA side branch.
   const bool via = qa.int4_via_int8;
   const bool u_qkv = via || s_qkv != nullptr, u_o = via || s_o != nullptr, u_up = via || s_up != nullptr,
@@ -626,16 +638,16 @@ void run_snapref_block(const BlockTensors& w, const FusedBlockBuffers& a, const 
   const auto linear = [&](const Tensor& out, const Tensor& in, const Tensor& weight) {
     g.gemm->linear(out, in, weight, nullptr, g.workspace, g.workspace_bytes, stream);
   };
-  // Use native INT4 on Ampere/Ada, and the same INT8 GEMM fallback as the base block elsewhere.
+  // Use the same packed INT4 or unpacked INT8 path as the base block.
   const auto project = [&](const Tensor& out, const Tensor& in, const Tensor& dense, const Int8Linear& w8,
-                           const Int4Linear& w4, const Tensor* situ = nullptr) {
+                           const Int4Linear& w4, bool situ = false) {
     auto* codes = work.codes.ptr<std::int8_t>();
     float* scale = work.scales.ptr<float>();
     const auto rows = in.dim(0), k = in.dim(1);
     if (!w8.empty()) {
       kq::rotate_quantize(bf(in), k, codes, k, scale, rows, static_cast<int>(k), stream);
       const auto op = operands(codes, k, scale, w8, rows);
-      if (situ != nullptr) kq::int8_gemm_situ_glu(op, bf_mut(*situ), situ->stride[0], stream);
+      if (situ) kq::int8_gemm_situ_glu(op, bf_mut(out), out.stride[0], stream);
       else kq::int8_gemm(op, nullptr, bf_mut(out), out.stride[0], stream);
     } else if (!w4.empty()) {
       auto* packed = reinterpret_cast<std::uint8_t*>(codes + (quant.int4_via_int8 ? rows * k : 0));
@@ -646,16 +658,15 @@ void run_snapref_block(const BlockTensors& w, const FusedBlockBuffers& a, const 
         unpack_int4(w4.w.data, k / 2, quant.int4_unpack, k, n, k, stream);
         const kq::Int8Operands op{codes, k, scale, static_cast<const std::int8_t*>(quant.int4_unpack),
                                   w4.scale.ptr<float>(), rows, n, k};
-        if (situ != nullptr) kq::int8_gemm_situ_glu(op, bf_mut(*situ), situ->stride[0], stream);
+        if (situ) kq::int8_gemm_situ_glu(op, bf_mut(out), out.stride[0], stream);
         else kq::int8_gemm(op, nullptr, bf_mut(out), out.stride[0], stream);
       } else {
         const auto op = operands4(packed, k / 2, scale, w4, rows);
-        if (situ != nullptr) kq4::int4_gemm_situ_glu(op, bf_mut(*situ), situ->stride[0], stream);
+        if (situ) kq4::int4_gemm_situ_glu(op, bf_mut(out), out.stride[0], stream);
         else kq4::int4_gemm(op, nullptr, bf_mut(out), out.stride[0], stream);
       }
     } else {
       linear(out, in, dense);
-      if (situ != nullptr) kernels::situ_glu(out, *situ, stream);
     }
   };
   const auto add = [&](const Tensor& out, const Tensor& base, const Tensor& in, SnapSite site) {
@@ -705,8 +716,7 @@ void run_snapref_block(const BlockTensors& w, const FusedBlockBuffers& a, const 
     kernels::moss_rope_apply(q, rope.slice0(0, image_tokens), q, stream);
     const auto n = refs->cache.tokens();
     const Tensor kv = refs->cache.kv.slice0(bi, bi + 1).reshaped({n, 2 * kD});
-    const Tensor keys = negative && refs->negative_keys.data != nullptr
-        ? refs->negative_keys.slice0(bi, bi + 1).reshaped({n, kD}) : kv;
+    const Tensor keys = refs->keys(kv, negative, stream);
     read = work.extra.slice0(0, image_tokens);
     attention::flash_fwd(q, heads(keys, 0), heads(kv, kD), heads(read, 0), work.cu_q, refs->cu_k,
                          static_cast<int>(std::max(n, image_tokens)), false, kScale, a.lse, a.lse_bytes, stream);
@@ -719,14 +729,17 @@ void run_snapref_block(const BlockTensors& w, const FusedBlockBuffers& a, const 
   kernels::gated_residual(x, y, vec(a.mod, 2), x, stream);
 
   kernels::rms_norm_modulate_moss(x, w.norm2, vec(a.mod, 4), vec(a.mod, 3), y, stream);
-  const Tensor up = rows_of(a.big, 0, m, 2 * kF, 0, m);
-  const Tensor ffn = rows_of(a.big, 2 * kF * m, m, kF, 0, m);
-  if (refs == nullptr) {
-    project(up, y, w.up_gate, w.up_gate8, w.up_gate4);
-    add(up, up, y, SnapSite::kUp);
-    kernels::situ_glu(up, ffn, stream);
+  // Draw has no adapter on the FFN. The quantized SiTU epilogue writes just F columns, so it can reuse the
+  // attention buffer from its start. Prefill still needs both the full 2F projection and the activation.
+  const bool fused = refs != nullptr && (!w.up_gate8.empty() || !w.up_gate4.empty());
+  const Tensor ffn = rows_of(a.big, fused ? 0 : 2 * kF * m, m, kF, 0, m);
+  if (fused) {
+    project(ffn, y, w.up_gate, w.up_gate8, w.up_gate4, /*situ=*/true);
   } else {
-    project(up, y, w.up_gate, w.up_gate8, w.up_gate4, &ffn);
+    const Tensor up = rows_of(a.big, 0, m, 2 * kF, 0, m);
+    project(up, y, w.up_gate, w.up_gate8, w.up_gate4);
+    if (refs == nullptr) add(up, up, y, SnapSite::kUp);
+    kernels::situ_glu(up, ffn, stream);
   }
   project(y, ffn, w.down, w.down8, w.down4);
   if (refs == nullptr) add(y, y, ffn, SnapSite::kDown);

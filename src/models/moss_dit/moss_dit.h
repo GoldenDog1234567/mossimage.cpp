@@ -183,9 +183,8 @@ struct ComputeConfig {
   bool operator==(const ComputeConfig&) const = default;
 };
 
-// How INT4 linears run (dit_block_quant.h): kAuto = natively where the GPU has INT4 MMA (int4_mma_native()), else
-// through the INT8 GEMMs on unpacked operands; kNative / kViaInt8 force one (both give the same bits; kNative on a GPU
-// without INT4 MMA runs ptxas's emulation, A/B measurements only).
+// kAuto uses packed inputs with INT4 MMA or Pascal DP4A, else the INT8 GEMMs on unpacked operands.
+// kNative / kViaInt8 force one for A/B measurements (both give the same bits).
 enum class Int4Route { kAuto, kNative, kViaInt8 };
 
 // The precision of the block linears of a DiT index: "bf16" (quant == nullptr: the bundle, or every linear bf16),

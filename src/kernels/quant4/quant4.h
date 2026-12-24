@@ -21,7 +21,7 @@
 //   bf16 ULP.
 //
 // All pointers are device pointers. No allocation, no host synchronization: graph-capturable. Invalid arguments throw
-// std::invalid_argument. sm_80 or newer.
+// std::invalid_argument. sm_80 or newer, or the Pascal build with automatic tile selection (packed SIMT).
 #pragma once
 
 #include <cuda_bf16.h>

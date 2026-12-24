@@ -1340,6 +1340,7 @@ Pipeline::Impl::Planned Pipeline::Impl::plan_call(const CallModels& models, cons
   }
   in.caps.dit_host_pinned = true;
   in.caps.int4_mma_native = moss_dit::int4_mma_native();
+  in.caps.int4_packed_dp4a = moss_dit::int4_packed_dp4a();
   in.caps.nvfp4_native = src.precision == planner::Precision::kNvfp4 && kernels::nvfp4::available();
   if (m.lora_stack) {
     for (int bi = 0; bi < moss_dit::kLayers; ++bi) {

@@ -500,7 +500,8 @@ class Planner {
 
   std::string precision_text() const {
     std::string t = s_.dit_precision == Precision::kInt4
-                        ? (in_.caps.int4_mma_native ? "INT4 ConvRot" : "INT4 ConvRot (on the INT8 GEMMs: no INT4 MMA on this GPU)")
+                        ? (in_.caps.int4_packed_dp4a ? "INT4 ConvRot (packed DP4A)"
+                           : in_.caps.int4_mma_native ? "INT4 ConvRot" : "INT4 ConvRot (on the INT8 GEMMs: no INT4 MMA on this GPU)")
                     : s_.dit_precision == Precision::kNvfp4 ? "NVFP4"
                     : s_.dit_precision == Precision::kInt8  ? "INT8 ConvRot"
                                                             : "bf16";

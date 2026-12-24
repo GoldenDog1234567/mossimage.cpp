@@ -365,7 +365,8 @@ ComputeConfig MossDit::compute_config(const quant::QuantIndex* quant, AttentionM
   c.attention = attention;
   c.quantized = has_quantized_linears(quant) || attention != AttentionMode::kExact;
   c.int4 = has_int4_linears(quant);
-  c.int4_via_int8 = c.int4 && (int4_route == Int4Route::kViaInt8 || (int4_route == Int4Route::kAuto && !int4_mma_native()));
+  c.int4_via_int8 = c.int4 && (int4_route == Int4Route::kViaInt8 ||
+                              (int4_route == Int4Route::kAuto && !int4_mma_native() && !int4_packed_dp4a()));
   c.bf16_up_gate = quant == nullptr;
   c.nvfp4 = has_nvfp4_linears(quant);
   if (quant != nullptr) {
@@ -1194,6 +1195,22 @@ std::int64_t nvfp4_cols(const ComputeConfig& config) {
   return nvfp4_big_cols(config.nvfp4_up_gate, config.nvfp4_ffn || config.nvfp4_lora_ffn);
 }
 
+// SnapRef draw fuses SiTU on INT8/INT4 up projections even on the op-by-op path. A dense up projection
+// still materializes both 2F and F. Prefill always needs those columns for the adapter's up projection.
+std::int64_t forward_big_cols(std::int64_t hw, std::span<const std::int64_t> lengths, BlockPath path,
+                              const ComputeConfig& config, const FusedRouteSnapshot& route, bool snap) {
+  if (snap) return config.quantized && !config.bf16_up_gate && !config.nvfp4_up_gate ? kFusedBigCols : kBigCols;
+  if (config.quantized) return quant_big_cols(hw, lengths, config.bf16_up_gate, route, nvfp4_cols(config));
+  return big_cols(path, hw, lengths, route);
+}
+
+std::size_t forward_q8_bytes(std::int64_t hw, std::span<const std::int64_t> lengths, AttentionMode mode,
+                             std::int64_t ref_tokens, bool snap) {
+  // SnapRef processes CFG rows one at a time, including the unadapted negative at fidelity 1.
+  if (snap) lengths = std::span(std::max_element(lengths.begin(), lengths.end()), 1);
+  return q8_attention_workspace_bytes(hw, lengths, mode, ref_tokens);
+}
+
 // The quantized block's buffers for `total` tokens, after the activations (every caller's stack order): per-token
 // scales, the 8-bit attention workspace of q8_bytes, the LoRA t buffers (for `side_branches`), the INT4 unpack buffer
 // and the NVFP4 scales and Δ.
@@ -1240,11 +1257,9 @@ std::size_t MossDit::workspace_bytes(std::int64_t height, std::int64_t width, st
       path == BlockPath::kOpByOp ? FusedRouteSnapshot{} : (pinned != nullptr ? *pinned : fused_route_snapshot());
   StackPlan plan(nullptr);
   Activations(plan, total, total, static_cast<std::int64_t>(text_lengths.size()), true,
-              snap_rank > 0 ? kBigCols : config.quantized ? quant_big_cols(hw, text_lengths, config.bf16_up_gate, route, nvfp4_cols(config))
-                               : big_cols(path, hw, text_lengths, route),
-              ref_tokens);
+              forward_big_cols(hw, text_lengths, path, config, route, snap_rank > 0), ref_tokens);
   if (config.quantized) {
-    quant_buffers(plan, config, total, q8_attention_workspace_bytes(hw, text_lengths, config.attention, ref_tokens));
+    quant_buffers(plan, config, total, forward_q8_bytes(hw, text_lengths, config.attention, ref_tokens, snap_rank > 0));
   }
   TimeScratch{plan};
   return plan.total() + (snap_rank > 0 ? SnapWork::bytes(hw + *std::max_element(text_lengths.begin(), text_lengths.end()),
@@ -1265,7 +1280,9 @@ std::size_t MossDit::prefill_workspace_bytes(std::int64_t ref_tokens, BlockPath 
   Activations(plan, ref_tokens, ref_tokens, std::max(1, snap_images), true,
               snap_images > 0 ? kBigCols : config.quantized ? quant_big_cols(ref_tokens, none, config.bf16_up_gate, route, nvfp4_cols(config))
                                : big_cols(path, ref_tokens, none, route));
-  if (config.quantized) quant_buffers(plan, config, ref_tokens, q8_attention_workspace_bytes(ref_tokens, none, config.attention));
+  if (config.quantized) {
+    quant_buffers(plan, config, ref_tokens, snap_images > 0 ? 0 : q8_attention_workspace_bytes(ref_tokens, none, config.attention));
+  }
   TimeScratch{plan};
   return plan.total();
 }
@@ -1447,14 +1464,12 @@ void MossDit::forward(const Tensor& latents, float timestep, std::span<const Row
   runtime::StackScope scope(arena_);
   StackPlan plan(&arena_);
   Activations a(plan, total, total, static_cast<std::int64_t>(rows.size()), true,
-                snapref_ != nullptr ? kBigCols : quantized ? quant_big_cols(hw, lengths, config_.bf16_up_gate, route, nvfp4_cols(config_))
-                          : big_cols(path_, hw, lengths, route),
-                ref_tokens);
+                forward_big_cols(hw, lengths, path_, config_, route, snapref_ != nullptr), ref_tokens);
   // Quantized blocks: per-token activation scales and the 8-bit attention workspace (workspace_bytes' order).
   QuantBlockBuffers qa;
   if (quantized) {
-    qa = quant_buffers(plan, config_, total, q8_attention_workspace_bytes(hw, lengths, config_.attention, ref_tokens),
-                       lora_);
+    const auto q8_bytes = forward_q8_bytes(hw, lengths, config_.attention, ref_tokens, snapref_ != nullptr);
+    qa = quant_buffers(plan, config_, total, q8_bytes, lora_);
   }
   std::optional<SnapWork> snap_work;
   if (snapref_ != nullptr) {
@@ -1717,7 +1732,10 @@ void MossDit::prefill_references(std::span<const Tensor> latents, const RefKv& o
                 snap != nullptr ? kBigCols : quantized ? quant_big_cols(total, none, config_.bf16_up_gate, route, nvfp4_cols(config_))
                           : big_cols(path_, total, none, route));
   QuantBlockBuffers qa;
-  if (quantized) qa = quant_buffers(plan, config_, total, q8_attention_workspace_bytes(total, none, config_.attention), lora_);
+  if (quantized) {
+    // SnapRef prefill always runs exact attention, independently of the draw mode.
+    qa = quant_buffers(plan, config_, total, snap != nullptr ? 0 : q8_attention_workspace_bytes(total, none, config_.attention), lora_);
+  }
   std::optional<SnapWork> snap_work;
   void* snap_read = nullptr;
   void* snap_staging = nullptr;

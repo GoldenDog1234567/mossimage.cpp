@@ -36,6 +36,9 @@ void int4_gemm_gated_residual(const Int4Operands& op, const __nv_bfloat16* bias,
   detail::check_vector(name, "bias", bias, /*optional=*/true);
   detail::check_vector(name, "gate", gate, /*optional=*/false);
   if (p.m == 0) return;
+#if MOSSINFER_HAVE_SM60
+  if (detail::pascal_tile(name, tile)) return sm60::int4_gemm_gated_residual(op, bias, gate, residual, ldr, stream);
+#endif
   detail::with_tile(detail::resolve_tile(tile, p), [&](auto cfg) {
     detail::gated_residual<decltype(cfg)>(p, op, bias, gate, residual, ldr, stream);
   });

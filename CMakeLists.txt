@@ -193,7 +193,7 @@ if(MOSSINFER_TESTS)
     target_compile_definitions(mossinfer_tests PRIVATE MOSSINFER_HAVE_SM60=1)
     # These reference kernels are SIMT and can verify the Pascal dispatch on the device itself.
     set_property(SOURCE tests/unit/test_attention.cu tests/unit/test_attention_q8.cu tests/unit/test_quant_kernels.cu
-                 tests/unit/test_vae_kernels.cu
+                 tests/unit/test_quant4_kernels.cu tests/unit/test_vae_kernels.cu
                  APPEND PROPERTY COMPILE_OPTIONS "--generate-code=arch=compute_60,code=sm_60")
   endif()
   if(MOSSINFER_SM70)

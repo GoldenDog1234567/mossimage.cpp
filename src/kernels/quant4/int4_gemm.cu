@@ -120,6 +120,9 @@ void int4_gemm(const Int4Operands& op, const __nv_bfloat16* bias, __nv_bfloat16*
   detail::check_output(name, "out", out, ldo, p.n);
   detail::check_vector(name, "bias", bias, /*optional=*/true);
   if (p.m == 0) return;
+#if MOSSINFER_HAVE_SM60
+  if (detail::pascal_tile(name, tile)) return sm60::int4_gemm(op, bias, out, ldo, stream);
+#endif
   detail::with_tile(detail::resolve_tile(tile, p),
                     [&](auto cfg) { detail::plain<decltype(cfg)>(p, op, bias, out, ldo, stream); });
 }

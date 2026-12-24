@@ -1207,6 +1207,10 @@ TEST(Planner, Int4DitStreamsLessAndCostsLeast) {
   EXPECT_GE(emulated.dit.compute_s, int8.dit.compute_s);
   EXPECT_LT(emulated.dit.compute_s, int8.dit.compute_s * 1.1);
   EXPECT_NE(emulated.explanation.find("on the INT8 GEMMs"), std::string::npos) << emulated.explanation;
+  in.caps.int4_packed_dp4a = true;
+  const ExecutionPlan packed = plan(in);
+  EXPECT_DOUBLE_EQ(packed.dit.compute_s, emulated.dit.compute_s);
+  EXPECT_NE(packed.explanation.find("packed DP4A"), std::string::npos) << packed.explanation;
 }
 
 TEST(Planner, TurboTier) {

@@ -276,9 +276,9 @@ struct Capabilities {
   // Streamed blocks may come from the weight files (false: only from a pinned host copy, e.g. blocks that carry merged
   // runtime-LoRA weights, which the files do not hold).
   bool dit_file_source = true;
-  // The GPU runs INT4 tensor-core MMA natively (moss_dit::int4_mma_native: compute capability 8.x). Without it the INT4
-  // linears run the INT8 GEMMs on unpacked operands, and are costed at that speed.
+  // Packed DP4A avoids the global unpack but still uses INT8 dot products, not tensor-core INT4 MMA.
   bool int4_mma_native = true;
+  bool int4_packed_dp4a = false;
   // The NVFP4 GEMMs run here (kernels::nvfp4::available(): compute capability 12.0 and the sm_120a kernels built): they
   // are costed at their measured rate. Without them an NVFP4 DiT is refused (resolve_tier); a plan made anyway costs
   // them at the INT8 rate, never faster than measured.

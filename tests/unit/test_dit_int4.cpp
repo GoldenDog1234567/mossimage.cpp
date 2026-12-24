@@ -54,6 +54,7 @@
 #include "models/moss_dit/dit_kernels.h"
 #include "models/moss_dit/dit_weights.h"
 #include "models/moss_dit/moss_dit.h"
+#include "models/moss_dit/snapref.h"
 #include "runtime/device_arena.h"
 #include "runtime/pinned_ring.h"
 #include "reference_gpu.h"
@@ -344,6 +345,29 @@ TEST(DitInt4Kernels, UnpackMatchesHost) {
       }
     }
   }
+}
+
+TEST(DitInt4Kernels, SnapRefWorkspace) {
+  // Exercise both the dry-run sizing and the actual arena layout without any model files.
+  constexpr std::int64_t tokens = 257;
+  constexpr int rank = 64;
+  for (bool prefill : {false, true}) {
+    mi::runtime::DeviceArena arena(md::SnapWork::bytes(tokens, rank, prefill));
+    const md::SnapWork work(arena, tokens, rank, prefill);
+    EXPECT_EQ(arena.available(), 0u);
+    EXPECT_GE(work.codes.nbytes(), static_cast<std::size_t>(tokens * md::kFfnDim * 3 / 2));
+    if (!prefill) {
+      // The reference read survives another base projection and its adapter update.
+      MI_CUDA_CHECK(cudaMemset(work.extra.data, 0x55, work.extra.nbytes()));
+      MI_CUDA_CHECK(cudaMemset(work.codes.data, 0, work.codes.nbytes()));
+      MI_CUDA_CHECK(cudaMemset(work.delta.data, 0, work.delta.nbytes()));
+      const auto read = download<std::uint16_t>(work.extra);
+      EXPECT_TRUE(std::all_of(read.begin(), read.end(), [](auto v) { return v == 0x5555; }));
+    }
+  }
+  const auto kv = md::MossDit::reference_cache_bytes(tokens);
+  EXPECT_EQ(md::SnapRef::cache_bytes(tokens, false), kv);
+  EXPECT_EQ(md::SnapRef::cache_bytes(tokens, true), kv + tokens * kDim * sizeof(std::uint16_t));
 }
 
 // ---- Block level ---------------------------------------------------------------------------------------------
@@ -910,7 +934,7 @@ TEST_F(DitInt4Model, Int4RouteViaInt8EqualsNative) {
     }
   }
   model_->set_int4_route(md::Int4Route::kAuto);
-  EXPECT_EQ(model_->compute_config().int4_via_int8, !md::int4_mma_native());
+  EXPECT_EQ(model_->compute_config().int4_via_int8, !md::int4_mma_native() && !md::int4_packed_dp4a());
 }
 
 TEST_F(DitInt4Model, VarlenBatchBitExactPerRow) {

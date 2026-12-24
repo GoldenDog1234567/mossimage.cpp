@@ -4,6 +4,7 @@
 
 #include "core/tensor.h"
 #include "kernels/quant/quant.h"
+#include "kernels/quant4/quant4.h"
 
 namespace mi::kernels::sm60 {
 
@@ -17,5 +18,11 @@ void int8_gemm(const quant::Int8Operands& op, const __nv_bfloat16* bias, __nv_bf
 void int8_gemm_gated_residual(const quant::Int8Operands& op, const __nv_bfloat16* bias, const __nv_bfloat16* gate,
                               __nv_bfloat16* residual, std::int64_t ldr, cudaStream_t stream);
 void int8_gemm_situ_glu(const quant::Int8Operands& op, __nv_bfloat16* out, std::int64_t ldo, cudaStream_t stream);
+
+void int4_gemm(const quant4::Int4Operands& op, const __nv_bfloat16* bias, __nv_bfloat16* out, std::int64_t ldo,
+               cudaStream_t stream);
+void int4_gemm_gated_residual(const quant4::Int4Operands& op, const __nv_bfloat16* bias, const __nv_bfloat16* gate,
+                              __nv_bfloat16* residual, std::int64_t ldr, cudaStream_t stream);
+void int4_gemm_situ_glu(const quant4::Int4Operands& op, __nv_bfloat16* out, std::int64_t ldo, cudaStream_t stream);
 
 }  // namespace mi::kernels::sm60

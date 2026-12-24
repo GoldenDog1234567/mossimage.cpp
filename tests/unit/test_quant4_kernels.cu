@@ -36,6 +36,7 @@
 #include "kernels/fused/fused_gemm.h"
 #include "kernels/quant/quant.h"
 #include "kernels/quant4/quant4.h"
+#include "kernels/sm60/sm60.h"
 #include "util/npy.h"
 #include "weights/quant/convrot_w4a4.h"
 #include "weights/quant/quant_codec.h"
@@ -546,6 +547,7 @@ void check_int4_against_oracle(const Int4Data& d, const std::vector<int>& rows, 
   const auto ref_res = int4_oracle(d, rows, 1, bias, as_bf16(res0));
   const auto ref_situ = situ_of(int4_oracle(d, rows, 2, nullptr, nullptr), static_cast<std::int64_t>(rows.size()), d.n);
   for (Int4Tile tile : tiles) {
+    if (tile != Int4Tile::kAuto && mi::kernels::sm60::pascal()) continue;
     const std::string tag = label + " tile " + q4::int4_tile_name(tile);
     q4::int4_gemm(d.ops(), bias, as_bf16(out), d.n, nullptr, tile);
     EXPECT_EQ(count_diff(download_rows(out.get(), d.n, d.n, rows), ref_plain), 0u) << tag << " int4_gemm";
@@ -622,6 +624,7 @@ TEST(GpuQuant4Kernels, Int4GemmMatchesReference) {
   Buf<std::uint16_t> out(static_cast<std::size_t>(m * n)), res(residual), situ(static_cast<std::size_t>(m * n / 2));
   const auto y_ref = load("gemm_y").to_vector<std::uint16_t>(), yb_ref = load("gemm_y_bias").to_vector<std::uint16_t>();
   for (Int4Tile tile : kTiles4) {
+    if (tile != Int4Tile::kAuto && mi::kernels::sm60::pascal()) continue;
     const std::string tag = q4::int4_tile_name(tile);
     q4::int4_gemm(op, nullptr, as_bf16(out), n, nullptr, tile);
     EXPECT_EQ(count_diff(out.download(), y_ref), 0u) << tag << " no bias";
@@ -661,12 +664,30 @@ TEST(GpuQuant4Kernels, Int4GemmEdgeShapes) {
     std::int64_t m, n, k, ldx;
   };
   for (const Case c : {Case{1, 264, 512, 0}, Case{7, 128, 96, 0}, Case{129, 520, 1056, 0}, Case{300, 256, 3072, 1600},
-                       Case{65, 8, 32, 16}}) {
+                       Case{65, 8, 32, 16}, Case{193, 1032, 384, 208}}) {
     const Int4Data d(c.m, c.n, c.k, static_cast<std::uint64_t>(c.m * 7 + c.k), c.ldx);
     check_int4_against_oracle(d, all_rows(d.m), kTiles4, true,
                               std::to_string(c.m) + "x" + std::to_string(c.n) + "x" + std::to_string(c.k));
   }
 }
+
+#if MOSSINFER_HAVE_SM60
+TEST(GpuQuant4Kernels, PackedDotOverflowBoundary) {
+  if (!mi::kernels::sm60::pascal()) GTEST_SKIP() << "Pascal only";
+  // Each product of two -8 codes is 64. At K=131072, scaling both operands by 16 would wrap to INT32_MIN.
+  for (const int k : {131072 - 128, 131072}) {
+    constexpr int n = 8;
+    Buf<std::uint8_t> x(std::vector<std::uint8_t>(k / 2, 0x88)), w(std::vector<std::uint8_t>(n * k / 2, 0x88));
+    Buf<float> xs(std::vector<float>{1.0f}), ws(std::vector<float>(n, 1.0f));
+    Buf<std::uint16_t> out(n);
+    q4::Int4Operands op{x.get(), k / 2, xs.get(), w.get(), ws.get(), 1, n, k};
+    q4::int4_gemm(op, nullptr, as_bf16(out), n, nullptr);
+    const auto expected = bf16_bits(rbf_host(64.0f * static_cast<float>(k)));
+    EXPECT_EQ(out.download(), std::vector<std::uint16_t>(n, expected));
+    EXPECT_THROW(q4::int4_gemm(op, nullptr, as_bf16(out), n, nullptr, Int4Tile::k64x128x128), std::invalid_argument);
+  }
+}
+#endif
 
 TEST(GpuQuant4Kernels, Int4GemmRejectsBadOperands) {
   Int4Data d(64, 256, 512, 5);
@@ -736,14 +757,15 @@ TEST(GpuQuant4Kernels, GraphCaptureOnStream) {
   MI_CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
   cudaGraph_t graph = nullptr, graph_res = nullptr;
   cudaGraphExec_t exec = nullptr, exec_res = nullptr;
+  const auto tile = [](Int4Tile modern) { return mi::kernels::sm60::pascal() ? Int4Tile::kAuto : modern; };
   MI_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
   q4::convrot_quantize_int4(as_bf16(xd), 768, q1.get(), 384, s1.get(), 64, 768, stream);
-  q4::int4_gemm(d4.ops(), as_bf16(d4.bias), as_bf16(o4), d4.n, stream, Int4Tile::k64x128x128);
-  q4::int4_gemm_situ_glu(d4.ops(), as_bf16(situ), d4.n / 2, stream, Int4Tile::k128x256x128);
+  q4::int4_gemm(d4.ops(), as_bf16(d4.bias), as_bf16(o4), d4.n, stream, tile(Int4Tile::k64x128x128));
+  q4::int4_gemm_situ_glu(d4.ops(), as_bf16(situ), d4.n / 2, stream, tile(Int4Tile::k128x256x128));
   MI_CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
   // The gated residual updates in place: captured alone and replayed once.
   MI_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-  q4::int4_gemm_gated_residual(d4.ops(), nullptr, as_bf16(d4.gate), as_bf16(res), d4.n, stream, Int4Tile::k256x128x128);
+  q4::int4_gemm_gated_residual(d4.ops(), nullptr, as_bf16(d4.gate), as_bf16(res), d4.n, stream, tile(Int4Tile::k256x128x128));
   MI_CUDA_CHECK(cudaStreamEndCapture(stream, &graph_res));
   MI_CUDA_CHECK(cudaGraphInstantiate(&exec, graph, 0));
   MI_CUDA_CHECK(cudaGraphInstantiate(&exec_res, graph_res, 0));

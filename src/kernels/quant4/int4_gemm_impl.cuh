@@ -17,6 +17,7 @@
 
 #include "kernels/quant/int8_gemm_impl.cuh"  // Nodes, TileCfg, UpGatePermuteB, kUpGateGroup
 #include "kernels/quant4/quant4.h"
+#include "kernels/sm60/sm60.h"
 
 namespace mi::kernels::quant4::detail {
 
@@ -70,6 +71,13 @@ Problem check_operands(const char* op, const Int4Operands& a);
 void check_output(const char* op, const char* name, const void* p, std::int64_t ld, std::int64_t n_out);
 void check_vector(const char* op, const char* name, const void* p, bool optional);
 Int4Tile resolve_tile(Int4Tile tile, const Problem& p);
+#if MOSSINFER_HAVE_SM60
+inline bool pascal_tile(const char* op, Int4Tile tile) {
+  if (!sm60::pascal()) return false;
+  if (tile != Int4Tile::kAuto) kernels::detail::fail(op, "a forced INT4 tile requires sm_80+; Pascal selects its own tile");
+  return true;
+}
+#endif
 void check_status(cutlass::Status status, const char* op, const char* stage);
 
 template <class Gemm>
