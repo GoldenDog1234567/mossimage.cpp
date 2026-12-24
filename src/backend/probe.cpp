@@ -131,14 +131,17 @@ void evaluate_device(DeviceInfo& dev, int driver_version, int build_cuda_version
   dev.supported = false;
   dev.reason.clear();
   if (std::tie(dev.cc_major, dev.cc_minor) < std::tie(kMinComputeMajor, kMinComputeMinor)) {
-    // The sm_80 path needs Ampere; a build with the sm_75 kernel family reaches down to Turing.
     dev.reason = "compute capability " + cc_string(dev.cc_major, dev.cc_minor) + " is below the required " +
                  cc_string(kMinComputeMajor, kMinComputeMinor) +
-                 (MOSSINFER_HAVE_SM70 ? " (Volta or newer)" :
+                 (MOSSINFER_HAVE_SM60 ? " (Pascal or newer)" : MOSSINFER_HAVE_SM70 ? " (Volta or newer)" :
                   MOSSINFER_HAVE_SM75 ? " (Turing or newer)" : " (Ampere or newer)");
     return;
   }
   const Flavour build = flavour_of_cuda_version(build_cuda_version);
+  if (dev.cc_major == 6 && build_cuda_version >= 13000) {
+    dev.reason = "Pascal needs a CUDA 12 build; CUDA 13 removed its compilation and library support";
+    return;
+  }
   if (dev.cc_major == 7 && dev.cc_minor < 5 && build_cuda_version >= 13000) {
     dev.reason = "Volta needs a CUDA 12 build; CUDA 13 removed its compilation and library support";
     return;

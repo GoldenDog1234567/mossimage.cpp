@@ -391,7 +391,7 @@ class Builder {
 // to_model_index and the text encoder read every scale whole, so a hostile I8 [N, 1] weight with an F32 [N] scale
 // would make them read and copy 4N bytes. Builder checked the scale tensors against [n, k] per layout, so with the
 // canonical [n, k] they are bounded too.
-void check_linear_shape(ModelKind kind, const QuantLinear& l) {
+void check_linear_shape(ModelKind kind, const QuantLinear& l, int text_width) {
   if (weights::testing::any_model_shapes()) return;
   bool known = false;
   std::int64_t n = 0, k = 0;
@@ -403,7 +403,7 @@ void check_linear_shape(ModelKind kind, const QuantLinear& l) {
       n = fused ? 3 * t->n : t->n;
       k = t->k;
     }
-  } else if (const weights::TeTensor* t = weights::find_qwen35_text_tensor(l.name + ".weight");
+  } else if (const weights::TeTensor* t = weights::find_qwen35_text_tensor(l.name + ".weight", text_width);
              t != nullptr && t->linear) {
     known = true;
     n = t->shape[0];
@@ -429,9 +429,9 @@ void check_linear_shape(ModelKind kind, const QuantLinear& l) {
 
 // Every other kept tensor of a text encoder (norms, conv1d, A_log, dt_bias, a bf16 embedding table) must be one of
 // weights::qwen35_text_tensors with its shape, before any is read (the text encoder reads the F32 ones whole).
-void check_text_tensor(const IndexedTensor& t) {
+void check_text_tensor(const IndexedTensor& t, int text_width) {
   if (weights::testing::any_model_shapes()) return;
-  const weights::TeTensor* e = weights::find_qwen35_text_tensor(t.name);
+  const weights::TeTensor* e = weights::find_qwen35_text_tensor(t.name, text_width);
   if (e != nullptr && e->shape == t.shape) return;
   const std::string found = "tensor '" + t.name + "' " + weights::dtype_name(t.dtype) + " " + shape_str(t.shape);
   if (e == nullptr) fail(found + " is not a tensor of the MOSS-Image text encoder");
@@ -544,7 +544,7 @@ namespace {
 
 // `parsed`: the header of the single file `path`, already read (open_quant_model(const SafetensorsFile&)).
 QuantModel open_quant_model_impl(const fs::path& path, std::optional<ModelKind> kind,
-                                 const weights::SafetensorsFile* parsed = nullptr) {
+                                 const weights::SafetensorsFile* parsed = nullptr, int text_width = 4096) {
   QuantModel model;
   std::vector<fs::path> paths;
   if (parsed != nullptr) {
@@ -613,10 +613,16 @@ QuantModel open_quant_model_impl(const fs::path& path, std::optional<ModelKind> 
   }
   // Qwen3_5ForCausalLM checkpoints name the decoder `model.layers.*`; the engine's encoder reads the Qwen3_5Model
   // layout that diffusers and Comfy-Org ship.
-  for (const Raw& r : raws) {
+  for (Raw& r : raws) {
     if (r.t.name.starts_with("model.layers.") || r.t.name.starts_with("model.embed_tokens.")) {
-      fail(util::path_utf8(path) + ": a text-only Qwen3.5 checkpoint ('" + r.t.name + "'); the text encoder must use the Qwen3_5Model "
-           "layout (model.language_model.*, as in the diffusers bundle and Comfy-Org's qwen3.5 file)");
+      if (text_width == 4096) {
+        fail(util::path_utf8(path) + ": a text-only Qwen3.5 checkpoint ('" + r.t.name + "'); the text encoder must use the Qwen3_5Model "
+             "layout (model.language_model.*, as in the diffusers bundle and Comfy-Org's qwen3.5 file)");
+      }
+    }
+    if (text_width != 4096 && (r.t.name.starts_with("model.layers.") || r.t.name.starts_with("model.embed_tokens.") ||
+                              r.t.name == "model.norm.weight")) {
+      r.t.name.replace(0, 6, "language_model.");
     }
   }
   if (!kind) {
@@ -649,9 +655,22 @@ QuantModel open_quant_model_impl(const fs::path& path, std::optional<ModelKind> 
 
   // Configs of kept modules, keyed by canonical name.
   std::map<std::string, std::pair<Config, std::string>> configs;  // module -> (config, where it came from)
+  if (text_width != 4096) {
+    if (const auto it = model.metadata.find("moss_quant"); it != model.metadata.end()) {
+      const auto cfg = json::parse(it->second, {.max_values = kMaxConfigValues});
+      for (const Raw& r : kept) {
+        if (r.t.dtype == weights::DType::kI8 && r.t.name.ends_with(".weight")) {
+          const std::string module = r.t.name.substr(0, r.t.name.size() - 7);
+          pending.push_back({module, "moss_quant", cfg, {}, {}});
+        }
+      }
+    }
+  }
   std::map<fs::path, weights::FileReader> config_readers;
   for (const PendingConfig& pc : pending) {
-    const Canon c = canonical(model.kind, pc.module, true);
+    const std::string module = text_width != 4096 && pc.module.starts_with("model.layers.")
+                                   ? "language_model." + pc.module.substr(6) : pc.module;
+    const Canon c = canonical(model.kind, module, true);
     if (!c.exclude.empty()) {
       if (pc.value == std::nullopt) exclude(c.exclude, 0);  // a comfy_quant tensor of an excluded module
       continue;
@@ -678,7 +697,7 @@ QuantModel open_quant_model_impl(const fs::path& path, std::optional<ModelKind> 
   std::vector<QuantLinear> linears;
   std::set<std::string> modules_done;
   auto add = [&](QuantLinear l) {
-    check_linear_shape(model.kind, l);
+    check_linear_shape(model.kind, l, text_width);
     if (is_fused_qkv(model.kind, l.name)) {
       for (auto& part : b.unfuse(l)) linears.push_back(std::move(part));
     } else {
@@ -695,7 +714,8 @@ QuantModel open_quant_model_impl(const fs::path& path, std::optional<ModelKind> 
     const std::string& n = kept[i].t.name;
     if (kept[i].used || !n.ends_with(".weight")) continue;
     const std::string m = n.substr(0, n.size() - 7);
-    if (modules_done.count(m) || !(is_gemm_module(model.kind, m) || is_fused_qkv(model.kind, m))) continue;
+    const bool student_embed = text_width != 4096 && m == "language_model.embed_tokens";
+    if (modules_done.count(m) || !(student_embed || is_gemm_module(model.kind, m) || is_fused_qkv(model.kind, m))) continue;
     add(b.unquantized(m));
     modules_done.insert(m);
   }
@@ -708,7 +728,7 @@ QuantModel open_quant_model_impl(const fs::path& path, std::optional<ModelKind> 
   }
   for (Raw& r : kept) {
     if (r.used) continue;
-    if (model.kind == ModelKind::kTextEncoder) check_text_tensor(r.t);
+    if (model.kind == ModelKind::kTextEncoder) check_text_tensor(r.t, text_width);
     model.tensors.push_back(std::move(r.t));
   }
   std::sort(linears.begin(), linears.end(), [](const QuantLinear& a, const QuantLinear& c) { return a.name < c.name; });
@@ -734,6 +754,10 @@ QuantModel open_quant_model(const weights::SafetensorsFile& file, std::optional<
   } catch (const fs::filesystem_error& e) {
     fail(util::path_utf8(file.path()) + ": cannot read (" + e.what() + ")");
   }
+}
+
+QuantModel open_mini_text_model(const weights::SafetensorsFile& file, int hidden) {
+  return open_quant_model_impl(file.path(), ModelKind::kTextEncoder, &file, hidden);
 }
 
 QuantModel open_quant_model(const fs::path& path, std::optional<ModelKind> kind) {

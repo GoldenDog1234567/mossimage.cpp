@@ -9,6 +9,7 @@
 #include "core/cuda_check.h"
 #include "core/varlen.h"
 #include "kernels/attention/flash_fwd_kernels.h"
+#include "kernels/sm60/sm60.h"
 #include "kernels/sm75/sm75.h"
 #include "kernels/sm70/sm70.h"
 
@@ -50,9 +51,8 @@ int tile_smem_bytes(FlashTile t) {
 std::atomic<FlashTile> g_tile_override{FlashTile::kAuto};
 
 // The kernels use cp.async and bf16 mma, which need sm_80+; on older parts they would compile to empty
-// bodies (see MI_FLASH_PARAM_MODIFIER) and silently leave `out` unwritten. A build with the sm_75 kernel family
-// (MOSSINFER_SM75) dispatches compute capability 7.x to kernels::sm75::flash_fwd instead, so this check only runs on
-// the sm_80 path. Checked once per device.
+// bodies (see MI_FLASH_PARAM_MODIFIER) and silently leave `out` unwritten. Compatibility builds dispatch first to
+// their own attention kernels, so this check only runs on the sm_80 path. Checked once per device.
 void require_sm80(int device) {
   static std::array<std::atomic<bool>, 64> ok{};
   if (device >= 0 && device < static_cast<int>(ok.size()) && ok[device].load()) return;
@@ -104,6 +104,13 @@ void flash_fwd(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& 
   }
   if (total_q == 0) return;
 
+#if MOSSINFER_HAVE_SM60
+  if (kernels::sm60::pascal()) {
+    kernels::sm60::flash_fwd(q, k, v, out, cu_seqlens_q, cu_seqlens_k, max_seqlen, causal, scale,
+                             static_cast<float*>(workspace), stream);
+    return;
+  }
+#endif
   // Mirrors mha_varlen_fwd + set_params_fprop (flash_api.cpp, v2.8.3) for: no dropout, no softcap,
   // no ALiBi, no paged KV, no window except causal (left = max_seqlen, right = 0).
   flash::Flash_fwd_params p{};

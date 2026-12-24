@@ -165,6 +165,8 @@ QuantModel open_quant_model(const std::filesystem::path& path, std::optional<Mod
 // The same for a single safetensors file whose header the caller already parsed (not read again; base_dir is its
 // directory). Configs and tensors are read from file.path().
 QuantModel open_quant_model(const weights::SafetensorsFile& file, std::optional<ModelKind> kind = std::nullopt);
+// Open a single student checkpoint with the Mini Encoder export naming and quantization metadata.
+QuantModel open_mini_text_model(const weights::SafetensorsFile& file, int hidden);
 
 // A MOSS-Image DiT in a GGUF file, for the converter (convert(): INT8 ConvRot or bf16 output; nothing reads it
 // directly): every tensor must be a MOSS-Image DiT tensor with its shape (weights::moss_dit_linears, the norms, an

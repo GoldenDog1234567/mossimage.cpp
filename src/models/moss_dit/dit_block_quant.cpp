@@ -1,5 +1,8 @@
 #include "models/moss_dit/dit_block_quant.h"
 
+#include "models/moss_dit/snapref.h"
+#include "kernels/basic/rope.h"
+
 #include <cuda_bf16.h>
 
 #include <algorithm>
@@ -41,6 +44,7 @@ attention_q8::Variant variant_of(AttentionMode m) {
     case AttentionMode::kQ8Fp16: return attention_q8::Variant::kInt8Fp16;
     case AttentionMode::kQ8Fp16F32Acc: return attention_q8::Variant::kInt8Fp16F32Acc;
     case AttentionMode::kQ8Fp8F32Acc: return attention_q8::Variant::kInt8Fp8F32Acc;
+    case AttentionMode::kQ8Dp4a: return attention_q8::Variant::kInt8Dp4a;
     default: return attention_q8::Variant::kInt8Fp8;
   }
 }
@@ -52,7 +56,7 @@ attention_q8::Options q8_options(AttentionMode m) {
 }
 
 constexpr AttentionMode kModes[] = {AttentionMode::kExact, AttentionMode::kQ8Fp16, AttentionMode::kQ8Fp16F32Acc,
-                                    AttentionMode::kQ8Fp8, AttentionMode::kQ8Fp8F32Acc};
+                                    AttentionMode::kQ8Fp8, AttentionMode::kQ8Fp8F32Acc, AttentionMode::kQ8Dp4a};
 
 Tensor rows_of(const Tensor& buf, std::int64_t offset, std::int64_t rows, std::int64_t cols, std::int64_t t0,
                std::int64_t t1) {
@@ -144,6 +148,7 @@ const char* attention_mode_name(AttentionMode m) {
     case AttentionMode::kQ8Fp16F32Acc: return "q8_fp16_f32acc";
     case AttentionMode::kQ8Fp8: return "q8_fp8";
     case AttentionMode::kQ8Fp8F32Acc: return "q8_fp8_f32acc";
+    case AttentionMode::kQ8Dp4a: return "q8_dp4a";
   }
   return "?";
 }
@@ -153,8 +158,8 @@ AttentionMode parse_attention_mode(std::string_view name) {
   for (const AttentionMode m : kModes) {
     if (name == attention_mode_name(m)) return m;
   }
-  throw std::invalid_argument("attention must be exact, q8 (= q8_fp8), q8_fp16, q8_fp16_f32acc, q8_fp8 or q8_fp8_f32acc, got \"" +
-                              std::string(name) + "\"");
+  throw std::invalid_argument("attention must be exact, q8 (= q8_fp8), q8_fp16, q8_fp16_f32acc, q8_fp8, "
+                              "q8_fp8_f32acc or q8_dp4a, got \"" + std::string(name) + "\"");
 }
 
 bool attention_supported(AttentionMode m) { return m == AttentionMode::kExact || attention_q8::supported(variant_of(m)); }
@@ -430,10 +435,9 @@ void run_block_quant(const BlockTensors& w, const QuantBlockBuffers& qa, const B
   // cu_seqlens_q == cu_seqlens_k and nothing reads the normed k first: no reference slots (kv is then the slotted
   // region, with cu_seqlens_k) and no K/V tap (it copies the normed, roped k). Otherwise qk_norm_rope_moss runs before
   // the tap and attention_q8 gets no norm_rope.
-  // sm_75's 8-bit attention has no fused norm/rope pre-pass (its own pre-pass quantizes rows); the separate
-  // qk_norm_rope_moss below gives the same bits, so keep it there.
+  // The Pascal and Turing pre-passes only quantize rows; run QK norm and RoPE separately there.
   const bool fused_norm_rope = attention != AttentionMode::kExact && slots == 0 && run.kv_tap == nullptr &&
-                               m >= kFusedNormRopeMinTokens && !kernels::sm75::turing();
+                               m >= kFusedNormRopeMinTokens && !kernels::sm75::fp16_weights();
   if (!fused_norm_rope) kernels::fused::qk_norm_rope_moss(qkv, static_cast<int>(kH), w.q_norm, w.k_norm, rope, stream);
   if (run.kv_tap != nullptr) {
     tap_reference_kv(qkv, run.kv_tap, stream);
@@ -608,6 +612,125 @@ void run_block_quant(const BlockTensors& w, const QuantBlockBuffers& qa, const B
     linear(y, ffn, w.down);
     kernels::gated_residual(x, y, vec(a.mod, 5), x, stream);
   }
+}
+
+void run_snapref_block(const BlockTensors& w, const FusedBlockBuffers& a, const BlockRun& run,
+                       const QuantBlockBuffers& quant, const QkvGemm& g, const SnapLayer& layer, const SnapWork& work,
+                       float delta_scale, const SnapRef* refs, int bi, std::int64_t image_tokens, bool negative,
+                       AttentionMode attention, cudaStream_t stream) {
+  const auto m = run.t1 - run.t0;
+  const Tensor x = a.x.slice0(run.t0, run.t1), y = a.y.slice0(run.t0, run.t1);
+  const Tensor rope = a.rope.slice0(run.t0, run.t1);
+  const Tensor qkv = rows_of(a.big, 0, m, 3 * kD, 0, m);
+  const Tensor attn = rows_of(a.big, 3 * kD * m, m, kD, 0, m);
+  const auto linear = [&](const Tensor& out, const Tensor& in, const Tensor& weight) {
+    g.gemm->linear(out, in, weight, nullptr, g.workspace, g.workspace_bytes, stream);
+  };
+  // Use native INT4 on Ampere/Ada, and the same INT8 GEMM fallback as the base block elsewhere.
+  const auto project = [&](const Tensor& out, const Tensor& in, const Tensor& dense, const Int8Linear& w8,
+                           const Int4Linear& w4, const Tensor* situ = nullptr) {
+    auto* codes = work.codes.ptr<std::int8_t>();
+    float* scale = work.scales.ptr<float>();
+    const auto rows = in.dim(0), k = in.dim(1);
+    if (!w8.empty()) {
+      kq::rotate_quantize(bf(in), k, codes, k, scale, rows, static_cast<int>(k), stream);
+      const auto op = operands(codes, k, scale, w8, rows);
+      if (situ != nullptr) kq::int8_gemm_situ_glu(op, bf_mut(*situ), situ->stride[0], stream);
+      else kq::int8_gemm(op, nullptr, bf_mut(out), out.stride[0], stream);
+    } else if (!w4.empty()) {
+      auto* packed = reinterpret_cast<std::uint8_t*>(codes + (quant.int4_via_int8 ? rows * k : 0));
+      kq4::convrot_quantize_int4(bf(in), k, packed, k / 2, scale, rows, static_cast<int>(k), stream);
+      if (quant.int4_via_int8) {
+        const auto n = w4.w.dim(0);
+        unpack_int4(packed, k / 2, codes, k, rows, k, stream);
+        unpack_int4(w4.w.data, k / 2, quant.int4_unpack, k, n, k, stream);
+        const kq::Int8Operands op{codes, k, scale, static_cast<const std::int8_t*>(quant.int4_unpack),
+                                  w4.scale.ptr<float>(), rows, n, k};
+        if (situ != nullptr) kq::int8_gemm_situ_glu(op, bf_mut(*situ), situ->stride[0], stream);
+        else kq::int8_gemm(op, nullptr, bf_mut(out), out.stride[0], stream);
+      } else {
+        const auto op = operands4(packed, k / 2, scale, w4, rows);
+        if (situ != nullptr) kq4::int4_gemm_situ_glu(op, bf_mut(*situ), situ->stride[0], stream);
+        else kq4::int4_gemm(op, nullptr, bf_mut(out), out.stride[0], stream);
+      }
+    } else {
+      linear(out, in, dense);
+      if (situ != nullptr) kernels::situ_glu(out, *situ, stream);
+    }
+  };
+  const auto add = [&](const Tensor& out, const Tensor& base, const Tensor& in, SnapSite site) {
+    const auto& d = layer[static_cast<int>(site)];
+    const Tensor t = work.intermediate.slice0(0, in.dim(0));
+    const Tensor delta = Tensor::view(work.delta.data, DType::kBF16, Device::kCUDA, {in.dim(0), d.b.dim(0)});
+    linear(t, in, d.a);
+    linear(delta, t, d.b);
+    snap_add_projection(out, base, delta, delta_scale, stream);
+  };
+  const auto part = [&](int i) {
+    Tensor t = Tensor::view(qkv.ptr<std::uint16_t>() + i * kD, DType::kBF16, Device::kCUDA, {m, kD});
+    t.stride[0] = 3 * kD;
+    return t;
+  };
+
+  kernels::rms_norm_modulate_moss(x, w.norm1, vec(a.mod, 1), vec(a.mod, 0), y, stream);
+  if (w.qkv_split) {
+    for (int i = 0; i < 3; ++i) project(part(i), y, w.qkv_part[i], w.qkv8_part[i], w.qkv4_part[i]);
+  } else {
+    project(qkv, y, w.qkv, w.qkv8, w.qkv4);
+  }
+  Tensor draw_q;
+  if (refs == nullptr) {
+    for (int i = 0; i < 3; ++i) add(part(i), part(i), y, static_cast<SnapSite>(i));
+  } else {
+    draw_q = work.query.slice0(0, image_tokens);
+    add(draw_q, part(0).slice0(0, image_tokens), y.slice0(0, image_tokens), SnapSite::kQ);
+  }
+  kernels::fused::qk_norm_rope_moss(qkv, static_cast<int>(kH), w.q_norm, w.k_norm, rope, stream);
+  if (run.kv_tap != nullptr) {
+    tap_reference_kv(qkv, run.kv_tap, stream);
+    if (run.tap_only) return;
+  }
+  if (attention == AttentionMode::kExact) {
+    attention::flash_fwd(heads(qkv, 0), heads(qkv, kD), heads(qkv, 2 * kD), heads(attn, 0), run.cu_seqlens,
+                         run.cu_seqlens, run.max_seqlen, false, kScale, a.lse, a.lse_bytes, stream);
+  } else {
+    attention_q8::attention_q8(q8_options(attention), heads(qkv, 0), heads(qkv, kD), heads(qkv, 2 * kD), heads(attn, 0),
+                               run.cu_seqlens, run.cu_seqlens, run.max_seqlen, kScale, quant.attn_workspace,
+                               quant.attn_workspace_bytes, stream);
+  }
+  Tensor read;
+  if (refs != nullptr) {
+    const Tensor q = heads(draw_q, 0);
+    kernels::rms_norm_moss(q, w.q_norm, q, stream);
+    kernels::moss_rope_apply(q, rope.slice0(0, image_tokens), q, stream);
+    const auto n = refs->cache.tokens();
+    const Tensor kv = refs->cache.kv.slice0(bi, bi + 1).reshaped({n, 2 * kD});
+    const Tensor keys = negative && refs->negative_keys.data != nullptr
+        ? refs->negative_keys.slice0(bi, bi + 1).reshaped({n, kD}) : kv;
+    read = work.extra.slice0(0, image_tokens);
+    attention::flash_fwd(q, heads(keys, 0), heads(kv, kD), heads(read, 0), work.cu_q, refs->cu_k,
+                         static_cast<int>(std::max(n, image_tokens)), false, kScale, a.lse, a.lse_bytes, stream);
+    snap_accumulate_read(attn.slice0(0, image_tokens), read, refs->lam.slice0(bi, bi + 1), refs->strength,
+                         negative ? 1.0f - refs->fidelity : 1.0f, stream);
+  }
+  project(y, attn, w.o, w.o8, w.o4);
+  if (refs == nullptr) add(y, y, attn, SnapSite::kO);
+  else add(y.slice0(0, image_tokens), y.slice0(0, image_tokens), read, SnapSite::kO);
+  kernels::gated_residual(x, y, vec(a.mod, 2), x, stream);
+
+  kernels::rms_norm_modulate_moss(x, w.norm2, vec(a.mod, 4), vec(a.mod, 3), y, stream);
+  const Tensor up = rows_of(a.big, 0, m, 2 * kF, 0, m);
+  const Tensor ffn = rows_of(a.big, 2 * kF * m, m, kF, 0, m);
+  if (refs == nullptr) {
+    project(up, y, w.up_gate, w.up_gate8, w.up_gate4);
+    add(up, up, y, SnapSite::kUp);
+    kernels::situ_glu(up, ffn, stream);
+  } else {
+    project(up, y, w.up_gate, w.up_gate8, w.up_gate4, &ffn);
+  }
+  project(y, ffn, w.down, w.down8, w.down4);
+  if (refs == nullptr) add(y, y, ffn, SnapSite::kDown);
+  kernels::gated_residual(x, y, vec(a.mod, 5), x, stream);
 }
 
 }  // namespace mi::moss_dit

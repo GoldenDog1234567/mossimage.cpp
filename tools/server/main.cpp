@@ -153,7 +153,9 @@ constexpr std::pair<std::string_view, std::string_view> kGenerateRenames[] = {
     // "control_images[0].image_path" -> "control.images[0].path".
     {"control_images", "control.images"}, {"reference_images", "references.images"},
     {"reference_max_edge", "references.max_edge"}, {".image_path", ".path"}, {"control_adapter", "control.adapter"},
-    {"control_lora_strength", "control.lora_strength"}};
+    {"control_lora_strength", "control.lora_strength"},
+    {"snapref_adapter", "snapref.adapter"}, {"snapref_mode", "snapref.mode"}, {"snapref_strength", "snapref.strength"},
+    {"snapref_fidelity", "snapref.fidelity"}};
 
 // The component methods' parameters and methods (their params keep the C fields' names, control_images and
 // control_adapter included).
@@ -507,6 +509,47 @@ class Params {
     if (!have_images) throw RequestError("invalid_params", "\"" + k0 + ".images\" is required");
     return r;
   }
+  // `snapref`: {"adapter": path (required), "mode": "auto"|"character"|"style"|"multi"?, "strength": number >= 0?,
+  // "fidelity": number in [0, 1]?}. The adapter reads the `references` images (with its own attention).
+  struct SnapRef {
+    std::string adapter;
+    std::optional<std::string> mode;
+    std::optional<double> strength;
+    std::optional<double> fidelity;
+  };
+  std::optional<SnapRef> snapref(std::string_view key) const {
+    const Value* v = find(key);
+    if (v == nullptr) return std::nullopt;
+    const std::string k0(key);
+    if (!v->is_object()) throw bad(key, "an object {\"adapter\", \"mode\"?, \"strength\"?, \"fidelity\"?}");
+    members(*v, k0, {"adapter", "mode", "strength", "fidelity"});
+    SnapRef r;
+    for (const auto& [k, m] : v->as_object()) {
+      if (k == "adapter") {
+        r.adapter = nonempty(m, k0 + ".adapter", "the adapter file");
+      } else if (k == "mode") {
+        const auto& modes = mi::server::kSnapRefModes;
+        if (!m.is_string() || std::ranges::find(modes, m.as_string()) == std::end(modes)) {
+          std::string names;
+          for (std::size_t i = 0; i < std::size(modes); ++i) {
+            names += std::string(i == 0 ? "" : i + 1 == std::size(modes) ? " or " : ", ") + str(modes[i]);
+          }
+          throw bad(k0 + ".mode", names);
+        }
+        r.mode = m.as_string();
+      } else if (k == "strength") {
+        const double d = numeric(m, k0 + ".strength");
+        if (!(d >= 0)) throw bad(k0 + ".strength", "a number >= 0");
+        r.strength = d;
+      } else {
+        const double d = numeric(m, k0 + ".fidelity");
+        if (!(d >= 0 && d <= 1)) throw bad(k0 + ".fidelity", "a number from 0 to 1");
+        r.fidelity = d;
+      }
+    }
+    if (r.adapter.empty()) throw RequestError("invalid_params", "\"" + k0 + ".adapter\" is required");
+    return r;
+  }
 
  private:
   static RequestError bad(std::string_view key, const std::string& what) {
@@ -786,6 +829,8 @@ class Server {
            ",\"components\":" + tf(caps & MI_CAP_COMPONENTS) +
            ",\"vision_references\":" + tf(caps & MI_CAP_VISION_REFERENCES) +
            ",\"vision_guidance\":" + tf(caps & MI_CAP_VISION_GUIDANCE) +
+           ",\"snapref\":" + tf(caps & MI_CAP_SNAPREF) +
+           ",\"mini_encoder\":" + tf(caps & MI_CAP_MINI_ENCODER) +
            "},\"values\":{" + values + "},\"probe\":{\"driver_cuda_version\":" +
            std::to_string(probe.driver_cuda_version) + ",\"runtime_cuda_version\":" + std::to_string(probe.runtime_cuda_version) +
            ",\"driver_compatible\":" + tf(probe.driver_compatible) + ",\"device_count\":" + std::to_string(probe.device_count) +
@@ -799,12 +844,13 @@ class Server {
   // load's parameters (also check's "load"): the strings, then the struct pointing into them (never copied).
   struct EngineRequest {
     mi_engine_params e{};
-    std::optional<std::string> model, cache_dir, dit_file, te_file, vae_file, te, distill;
+    std::optional<std::string> model, cache_dir, dit_file, te_file, vae_file, te, distill, mini_projection;
   };
   static void engine_request(const Params& p, EngineRequest& r) {
     p.only({"model", "mode", "device", "vram_budget_bytes", "vram_reserve_bytes", "host_ram_budget_bytes", "cache_dir",
             "embedding_cache", "direct_io", "block_path", "dit_file", "text_encoder_file", "vae_file", "tier", "attention",
-            "lora_strict", "time_embedding_file", "distill", "certificate_dirs", "dit_direct_io", "te_host_pin"});
+            "lora_strict", "time_embedding_file", "distill", "certificate_dirs", "dit_direct_io", "te_host_pin",
+            "mini_encoder_projection"});
     mi_engine_params& e = r.e;
     if (const mi_status s = mi_engine_params_init(&e, sizeof e); s != MI_OK) throw_status(s);
     r.model = p.string("model");
@@ -827,6 +873,9 @@ class Server {
     if (r.dit_file) e.dit_file = r.dit_file->c_str();
     if (r.te_file) e.text_encoder_file = r.te_file->c_str();
     if (r.vae_file) e.vae_file = r.vae_file->c_str();
+    // The Mini Encoder projection of a student text encoder (MI_CAP_MINI_ENCODER).
+    r.mini_projection = p.string("mini_encoder_projection");
+    if (r.mini_projection) e.mini_encoder_projection = r.mini_projection->c_str();
     const std::optional<mi_tier> tier = p.name("tier", mi::server::kTierNames);
     if (const auto v = p.name("attention", mi::server::kAttentionNames)) e.attention = *v;
     if (const auto v = p.boolean("lora_strict")) e.lora_strict = *v ? 1 : 0;
@@ -874,7 +923,7 @@ class Server {
             "include_prompts", "preview_output", "preview_every", "init_image", "mask", "mask_encoding",
             "denoise_strength", "resize", "hires", "distill", "control", "cfg_truncation", "step_cache",
             "references", "lora_placement",
-            "step_cache_threshold", "vision_references"});
+            "step_cache_threshold", "vision_references", "snapref"});
     auto w = std::make_unique<Work>();
     const auto output = p.string("output");
     if (!output || output->empty()) throw RequestError("invalid_params", "\"output\" (PNG path) is required");
@@ -890,7 +939,7 @@ class Server {
             "flow_multiplier", "noise_layout", "noise_source", "eta", "s_noise", "dataspace", "loras", "init_image", "mask",
             "mask_encoding", "denoise_strength", "resize", "hires", "distill", "control", "cfg_truncation", "step_cache",
             "references", "lora_placement",
-            "step_cache_threshold", "vision_references"});
+            "step_cache_threshold", "vision_references", "snapref"});
     auto w = std::make_unique<Work>();
     request_params(p, *w, true);
     return start(std::move(w), id, Kind::kPreload);
@@ -1012,7 +1061,7 @@ class Server {
       g.control_images = w->control_images.data();
       g.control_images_count = w->control_images.size();
     }
-    // Reference images of an edit adapter: paths only, like init_image (read by the library when the job runs).
+    // Edit and SnapRef reference images: paths only, like init_image (read when the job runs).
     if (auto r = p.references("references")) {
       w->reference_paths = std::move(r->images);
       for (const std::string& path : w->reference_paths) {
@@ -1023,6 +1072,17 @@ class Server {
       g.reference_images = w->references.data();
       g.reference_images_count = w->references.size();
       if (r->max_edge) g.reference_max_edge = static_cast<std::int32_t>(*r->max_edge);
+    }
+    // SnapRef Moss (MI_CAP_SNAPREF): the adapter path and its parameters; it reads the `references` images.
+    if (auto s = p.snapref("snapref")) {
+      w->snapref_adapter = std::move(s->adapter);
+      g.snapref_adapter = w->snapref_adapter.c_str();
+      if (s->mode) {
+        w->snapref_mode = std::move(*s->mode);
+        g.snapref_mode = w->snapref_mode.c_str();
+      }
+      if (s->strength) g.snapref_strength = *s->strength;
+      if (s->fidelity) g.snapref_fidelity = *s->fidelity;
     }
     // Vision references: paths only, as references.
     if (auto r = p.vision_references("vision_references")) {
@@ -1286,7 +1346,7 @@ class Server {
                        "dataspace", "loras", "save_metadata", "include_prompts", "preview_output", "preview_every",
                        "init_image", "mask", "mask_encoding", "denoise_strength", "resize", "hires", "distill", "control",
                        "cfg_truncation", "step_cache", "references", "lora_placement", "step_cache_threshold",
-                       "vision_references"});
+                       "vision_references", "snapref"});
       request_params(gen_params, w, false);
     } catch (const RequestError& e) {
       request_error = e;
@@ -1723,7 +1783,7 @@ class Server {
                "slg_layers", "slg_scale", "slg_start", "slg_stop", "max_sequence_length", "sampler", "scheduler",
                "flow_multiplier", "noise_layout", "noise_source", "eta", "s_noise", "dataspace", "loras", "init_image",
                "mask", "mask_encoding", "denoise_strength", "resize", "hires", "distill", "control", "cfg_truncation",
-               "step_cache", "references", "lora_placement", "step_cache_threshold", "vision_references"});
+               "step_cache", "references", "lora_placement", "step_cache_threshold", "vision_references", "snapref"});
       request_params(pp, plan, true);
       sp.plan_request = &plan.params;
     }
@@ -2392,6 +2452,7 @@ class Server {
     std::vector<mi_reference_image> references;  // points into reference_paths
     std::vector<std::string> vision_paths;
     std::vector<mi_reference_image> vision;      // points into vision_paths
+    std::string snapref_adapter, snapref_mode;
     Job* job = nullptr;
     Output* out = nullptr;
     mi_engine* engine = nullptr;

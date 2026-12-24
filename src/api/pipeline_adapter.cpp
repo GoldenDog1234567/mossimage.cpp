@@ -132,6 +132,7 @@ std::optional<planner::AttentionMode> to_attention(mi_attention a) {
     case MI_ATTENTION_Q8_FP16_F32ACC: return A::kQ8Fp16F32Acc;
     case MI_ATTENTION_Q8_FP8: return A::kQ8Fp8;
     case MI_ATTENTION_Q8_FP8_F32ACC: return A::kQ8Fp8F32Acc;
+    case MI_ATTENTION_Q8_DP4A: return A::kQ8Dp4a;
     case MI_ATTENTION_MAX_ENUM: break;
   }
   unknown("attention", static_cast<int>(a));
@@ -189,6 +190,7 @@ mi_attention from_attention(planner::AttentionMode a) {
     case planner::AttentionMode::kQ8Fp16F32Acc: return MI_ATTENTION_Q8_FP16_F32ACC;
     case planner::AttentionMode::kQ8Fp8: return MI_ATTENTION_Q8_FP8;
     case planner::AttentionMode::kQ8Fp8F32Acc: return MI_ATTENTION_Q8_FP8_F32ACC;
+    case planner::AttentionMode::kQ8Dp4a: return MI_ATTENTION_Q8_DP4A;
   }
   return MI_ATTENTION_DEFAULT;
 }
@@ -555,9 +557,30 @@ pipeline::Request to_request(const mi_gen_params& p, fs::path* distill_time_embe
   }
   q.accel.step_cache_threshold = p.step_cache_threshold > 0 ? std::optional<double>(p.step_cache_threshold) : std::nullopt;
 
-  // Reference images (MI_CAP_REFERENCE_IMAGES): pixels (copied) or files (read as RGB), in order; their sizes and the
-  // token limit are pipeline::validate's. Not loaded (validate only): a file's size is unknown here, so a 16x16
-  // stand-in (the file's existence is checked).
+  // SnapRef uses reference_images, retaining alpha like the CLI. The pipeline checks compatibility with the
+  // other generation options and, when it opens the adapter, whether the requested bank is available.
+  if (given(p.snapref_adapter)) q.snapref.adapter = existing_file(p.snapref_adapter, "snapref_adapter");
+  if (given(p.snapref_mode)) {
+    const std::string_view mode = p.snapref_mode;
+    if (mode != "auto" && mode != "character" && mode != "style" && mode != "multi") {
+      throw std::invalid_argument("snapref_mode must be \"auto\", \"character\", \"style\" or \"multi\".");
+    }
+    q.snapref.mode = mode;
+  }
+  if (!(p.snapref_strength >= 0 && p.snapref_strength <= FLT_MAX)) {
+    throw std::invalid_argument("snapref_strength must be finite, nonnegative and representable as a float.");
+  }
+  if (!(p.snapref_fidelity >= 0 && p.snapref_fidelity <= 1)) {
+    throw std::invalid_argument("snapref_fidelity must be in [0, 1].");
+  }
+  q.snapref.strength = static_cast<float>(p.snapref_strength);
+  q.snapref.fidelity = static_cast<float>(p.snapref_fidelity);
+  if (q.snapref.enabled() && q.snapref.mode == "multi" && p.reference_images_count < 2) {
+    throw std::invalid_argument("SnapRef multi needs at least two reference images.");
+  }
+
+  // Reference images: pixels (copied) or files, in order. Validation without decoding uses a 16x16 stand-in for
+  // files; the pipeline checks the real image sizes and token limit when it plans the job.
   if (p.reference_images_count > 0 && p.reference_images == nullptr) {
     throw std::invalid_argument("reference_images: NULL array with a nonzero count.");
   }
@@ -583,7 +606,7 @@ pipeline::Request to_request(const mi_gen_params& p, fs::path* distill_time_embe
     if (r.image != nullptr && r.image->channels != 1 && r.image->channels != 3 && r.image->channels != 4) {
       throw std::invalid_argument(name + ".image.channels must be 1, 3 or 4, not " + std::to_string(r.image->channels) + ".");
     }
-    const int channels = r.image != nullptr ? r.image->channels : 3;
+    const int channels = r.image != nullptr ? r.image->channels : (q.snapref.enabled() ? 4 : 3);
     const ImageInput in = check_image(r.image, r.image_path, channels, false, name + ".image");
     if (load_images || in.pixels != nullptr) {
       q.references.images.push_back(load_input(in, channels, false, name + ".image"));
@@ -713,6 +736,12 @@ pipeline::PipelineOptions to_options(const mi_engine_params& p) {
                                     "); set one of them.");
       }
       o.time_embedding_file = b.time_embedding;
+    }
+  }
+  if (given(p.mini_encoder_projection)) {
+    o.mini_encoder_projection = component(p.mini_encoder_projection, "mini_encoder_projection");
+    if (o.text_encoder_file.empty()) {
+      throw std::invalid_argument("mini_encoder_projection needs a student in text_encoder_file.");
     }
   }
   return o;

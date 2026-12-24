@@ -94,6 +94,7 @@ inline constexpr Name<mi_attention> kAttentionNames[] = {
     {"q8_fp16_f32acc", MI_ATTENTION_Q8_FP16_F32ACC},
     {"q8_fp8", MI_ATTENTION_Q8_FP8},
     {"q8_fp8_f32acc", MI_ATTENTION_Q8_FP8_F32ACC},
+    {"q8_dp4a", MI_ATTENTION_Q8_DP4A},
 };
 
 // The server's own spellings of mi_direct_io (the pipeline has an optional bool: unset, false, true).
@@ -115,6 +116,9 @@ inline constexpr Name<mi_step_cache> kStepCacheNames[] = {
     {"off", MI_STEP_CACHE_OFF},
     {"fbcache", MI_STEP_CACHE_FBCACHE},
 };
+
+// generate's `snapref.mode` (mi_gen_params.snapref_mode, a string: the adapter's bank).
+inline constexpr std::string_view kSnapRefModes[] = {"auto", "character", "style", "multi"};
 
 // lora::placement_name()'s spellings.
 inline constexpr Name<mi_lora_placement> kLoraPlacementNames[] = {
@@ -171,7 +175,7 @@ inline constexpr auto kDtypes = names_of(kDtypeNames);
 }  // namespace detail
 
 // The parameter each table validates, for hello's "values": load's (mode .. te_host_pin), then generate's and
-// preload's (sampler .. lora_placement), then the component methods' (run_begin's guidance and output,
+// preload's (sampler .. snapref.mode), then the component methods' (run_begin's guidance and output,
 // conditioning_import's dtype).
 struct ValueTable {
   std::string_view param;
@@ -192,6 +196,7 @@ inline constexpr ValueTable kValueTables[] = {
     {"mask_encoding", detail::kMaskEncodings},
     {"step_cache", detail::kStepCaches},
     {"lora_placement", detail::kLoraPlacements},
+    {"snapref.mode", kSnapRefModes},
     {"guidance", detail::kGuidances},
     {"output", detail::kStepOutputs},
     {"dtype", detail::kDtypes},

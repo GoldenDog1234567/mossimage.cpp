@@ -83,10 +83,9 @@ enum class DitSource {
 enum class Precision { kBf16, kInt8, kInt4, kNvfp4 };
 // Attention kernel of the DiT blocks (moss_dit::AttentionMode, one per attention_q8 variant): exact FA2, or 8-bit
 // (SageAttention-style, lossy).
-enum class AttentionMode { kExact, kQ8Fp16, kQ8Fp16F32Acc, kQ8Fp8, kQ8Fp8F32Acc };
+enum class AttentionMode { kExact, kQ8Fp16, kQ8Fp16F32Acc, kQ8Fp8, kQ8Fp8F32Acc, kQ8Dp4a };
 // Quality tiers (plan §P6), always the caller's choice: kReference = the DiT's bf16 GEMMs with exact attention; kHigh =
-// the loaded DiT's GEMMs (INT8 or bf16) with 8-bit attention; kTurbo = a 4-bit DiT (INT4 ConvRot or NVFP4) with 8-bit
-// attention.
+// the loaded DiT's GEMMs (INT8 or bf16); kTurbo = a 4-bit DiT (INT4 ConvRot or NVFP4). See resolve_tier below.
 enum class Tier { kReference, kHigh, kTurbo };
 enum class TeResidency {
   kStreamed,      // decoder layers stream from the weight files through `buffers` device layer buffers
@@ -99,7 +98,7 @@ const char* residency_name(DitResidency r);
 const char* residency_name(TeResidency r);
 const char* source_name(DitSource s);
 const char* precision_name(Precision p);        // "bf16", "int8", "int4", "nvfp4"
-// "exact", "q8_fp16", "q8_fp16_f32acc", "q8_fp8", "q8_fp8_f32acc" (the report's tokens).
+// "exact", "q8_fp16", "q8_fp16_f32acc", "q8_fp8", "q8_fp8_f32acc", "q8_dp4a" (the report's tokens).
 const char* attention_name(AttentionMode a);
 const char* tier_name(Tier t);                  // "reference", "high", "turbo"
 // "reference" / "high" / "turbo"; throws std::invalid_argument (naming the choices) otherwise.
@@ -113,9 +112,8 @@ bool is_q8(AttentionMode a);  // an 8-bit mode
 // `attention` takes the tier's default, the first of kTierAttention this device/build runs (q8_fp8, else q8_fp16: FP8
 // needs compute capability 8.9); a given `attention` overrides it. The result never depends on the request's size.
 //   reference  bf16 DiT and text encoder, exact attention. Refused for quantized weights and with an 8-bit attention.
-//   high       the loaded bf16 or INT8 DiT's GEMMs with 8-bit attention (exact only when asked for: a device/build
-//              without an 8-bit kernel is refused, never a silent fallback). Refused for a bf16 DiT with exact attention
-//              (that is the Reference tier) and for an INT4 or NVFP4 DiT (that is the Turbo tier).
+//   high       the loaded bf16 or INT8 DiT's GEMMs. Pre-Ampere defaults to exact; Pascal DP4A is opt-in only.
+//              Refused for all-bf16 weights with exact attention (Reference) and for an INT4 or NVFP4 DiT (Turbo).
 //   turbo      an INT4 or NVFP4 DiT (refused for any other): its 4-bit GEMMs, attention as for high.
 // An NVFP4 DiT where its GEMMs cannot run (nvfp4_native false: no FP4 tensor cores or no sm_120a kernels in the build)
 // is refused for every tier, and so is an 8-bit `attention` the device/build does not run.
@@ -131,7 +129,7 @@ inline constexpr AttentionMode kTierAttention[] = {AttentionMode::kQ8Fp8, Attent
 // Throws std::invalid_argument (naming the conflict) for a refused combination. An empty `supported` runs every kernel.
 // te_quantized: the text encoder is an INT8 / W4A8 file, a lossy dimension as an INT8 DiT is (reference refused; the
 // exact-attention configuration is a High-tier one). nvfp4_native: the NVFP4 GEMMs run here (Capabilities::nvfp4_native).
-// exact_when_no_q8: the device has no default 8-bit attention kernel (sm_7x), so an unset `attention` resolves to exact
+// exact_when_no_q8: the device has no default 8-bit attention kernel, so an unset `attention` resolves to exact
 // with a reason instead of refusing the tier (the default would otherwise be a silent, absent fallback).
 TierDecision resolve_tier(Tier tier, std::optional<AttentionMode> attention, Precision dit_precision,
                           const AttentionSupported& supported, bool te_quantized = false, bool nvfp4_native = false,

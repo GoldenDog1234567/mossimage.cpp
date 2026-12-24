@@ -300,13 +300,15 @@ class CpuProtocolTest(ProtocolTestBase):
                                                "preload": True, "release": True, "certificate_dirs": False,
                                                "te_host_pin": True, "progress_fraction": True, "inspect": True,
                                                "references": True, "check": True, "components": True,
-                                               "vision_references": True, "vision_guidance": True})
+                                               "vision_references": True, "vision_guidance": True,
+                                               "snapref": True, "mini_encoder": True})
         self.assertEqual(set(res["values"]), {"mode", "block_path", "tier", "attention", "dit_direct_io", "te_host_pin",
                                               "sampler", "scheduler", "noise_layout", "noise_source", "resize",
-                                              "mask_encoding", "step_cache", "lora_placement", "guidance", "output",
-                                              "dtype"})
+                                              "mask_encoding", "step_cache", "lora_placement", "snapref.mode",
+                                              "guidance", "output", "dtype"})
         self.assertEqual(res["values"]["tier"], ["reference", "high", "turbo"])  # exactly the accepted names
         self.assertEqual(res["values"]["mode"], ["min_memory", "balanced", "max_speed"])
+        self.assertEqual(res["values"]["snapref.mode"], ["auto", "character", "style", "multi"])
         probe = res["probe"]
         self.assertGreaterEqual(probe["device_count"], probe["supported_device_count"])
         self.assertIn(probe["recommended_flavour"], ("cu12", "cu13", ""))
@@ -406,7 +408,7 @@ class CpuProtocolTest(ProtocolTestBase):
             r = self.server.call("load", {"model": missing, "tier": tier}, id="t%d" % i)
             self.assertError(r, "invalid_argument", "t%d" % i)
             self.assertIn("not found", r["error"]["message"])
-        for i, att in enumerate(("default", "exact", "q8_fp16", "q8_fp16_f32acc", "q8_fp8", "q8_fp8_f32acc")):
+        for i, att in enumerate(("default", "exact", "q8_fp16", "q8_fp16_f32acc", "q8_fp8", "q8_fp8_f32acc", "q8_dp4a")):
             r = self.server.call("load", {"model": missing, "tier": "high", "attention": att, "lora_strict": True},
                                  id="a%d" % i)
             self.assertError(r, "invalid_argument", "a%d" % i)
@@ -458,7 +460,7 @@ class CpuProtocolTest(ProtocolTestBase):
             for v in values:
                 self.assertError(self.server.call("generate", dict(base, **{key: v}), id=v), "no_engine", v)
         ds = os.path.join(self.tmp, "dataspace.safetensors")
-        write_dataspace(ds, [1000, 750, 500, 250])  # read by the pre-check: the step codes bound the steps
+        write_dataspace(ds, [1000, 750, 500, 250])
         ok = dict(base, sampler="dataspace", dataspace=ds, loras=[{"path": lora, "strength": 0.5}, {"path": lora}],
                   flow_multiplier=1.5, eta=0.5, s_noise=1.0, save_metadata=False, include_prompts=False,
                   preview_output=os.path.join(self.tmp, "p.png"), preview_every=2)
@@ -599,6 +601,48 @@ class CpuProtocolTest(ProtocolTestBase):
         for i, params in enumerate([vision(weight=0.5), vision(start=0.3, stop=1), vision(weight=1.5, start=0, stop=0.7)]):
             self.assertError(self.server.call("generate", dict(base, **params), id="ok%d" % i), "no_engine", "ok%d" % i)
 
+    def test_snapref_params(self):
+        """generate's (and preload's) snapref object: adapter, bank, strength, fidelity."""
+        adapter = os.path.join(self.tmp, "snapref.safetensors")
+        with open(adapter, "wb") as f:
+            f.write(b"read by the adapter's load, not by the pre-check")
+        ref = os.path.join(self.tmp, "reference.png")
+        write_png(ref, 32, 32, lambda x, y: (x * 8, y * 8, 0))
+        base = {"prompt": "a detective", "output": os.path.join(self.tmp, "x.png"), "references": {"images": [ref]}}
+        snap = lambda **kw: {"snapref": dict({"adapter": adapter}, **kw)}
+        bad = [
+            ({"snapref": adapter}, '"snapref" must be an object'),
+            ({"snapref": {}}, '"snapref.adapter" is required'),
+            ({"snapref": {"adapter": ""}}, '"snapref.adapter" must be a non-empty string'),
+            ({"snapref": {"adapter": adapter + ".missing"}}, "snapref.adapter: file not found"),
+            (snap(mode="sketch"), '"snapref.mode" must be "auto", "character", "style" or "multi"'),
+            (snap(mode=1), '"snapref.mode" must be'),
+            (snap(strength=-1), '"snapref.strength" must be a number >= 0'),
+            (snap(strength="1"), '"snapref.strength" must be a number'),
+            (snap(fidelity=1.5), '"snapref.fidelity" must be a number from 0 to 1'),
+            (snap(fidelity=-0.1), '"snapref.fidelity" must be a number from 0 to 1'),
+            (snap(bank="style"), '"snapref" has an unknown member "bank"'),
+            (snap(mode="multi"), "SnapRef multi needs at least two reference images"),
+            # The C API's own rules for the fields (mi_gen_params_validate -> pipeline::validate).
+            (dict(snap(), loras=[{"path": adapter, "strength": 1}]), "SnapRef cannot be combined with runtime LoRAs"),
+            (dict(snap(), slg_scale=2, slg_layers=[22]), "Reference images do not work with an SLG row"),
+        ]
+        for i, (params, text) in enumerate(bad):
+            r = self.server.call("generate", dict(base, **params), id=i)
+            self.assertError(r, "invalid_params", i)
+            self.assertIn(text, r["error"]["message"], params)
+            self.assertNotIn("snapref_adapter", r["error"]["message"], params)
+        # A reference-image-free SnapRef request: the C API's own rule.
+        r = self.server.call("generate", dict({"prompt": "x", "output": base["output"]}, **snap()), id="noref")
+        self.assertError(r, "invalid_params", "noref")
+        self.assertIn("SnapRef needs at least one reference image", r["error"]["message"])
+        # Every valid value passes the pre-check (the missing engine answers next).
+        preload = {"references": base["references"]}
+        for i, params in enumerate([snap(), snap(mode="style", strength=0.5, fidelity=0.4),
+                                    snap(mode="character", strength=0), snap(mode="auto", strength=2, fidelity=0)]):
+            self.assertError(self.server.call("generate", dict(base, **params), id="ok%d" % i), "no_engine", "ok%d" % i)
+            self.assertError(self.server.call("preload", dict(preload, **params), id="pl%d" % i), "no_engine", "pl%d" % i)
+
     def test_control_and_accelerator_params(self):
         adapter = os.path.join(self.tmp, "control.safetensors")
         with open(adapter, "wb") as f:
@@ -703,7 +747,9 @@ class CpuProtocolTest(ProtocolTestBase):
         bad = [({"dit_direct_io": "on"}, '"dit_direct_io" must be "auto", "buffered" or "direct"'),
                ({"dit_direct_io": True}, '"dit_direct_io" must be a string'),
                ({"te_host_pin": "pinned"}, '"te_host_pin" must be "auto", "on" or "off"'),
-               ({"te_host_pin": 1}, '"te_host_pin" must be a string')]
+               ({"te_host_pin": 1}, '"te_host_pin" must be a string'),
+               ({"mini_encoder_projection": 5}, '"mini_encoder_projection" must be a string'),
+               ({"mini_encoder_projection": "a\u0000b"}, '"mini_encoder_projection" must be a string without NUL')]
         for i, (params, message) in enumerate(bad):
             r = self.server.call("load", dict(params, model=missing, tier="reference"), id=i)
             self.assertError(r, "invalid_params", i)
@@ -718,6 +764,9 @@ class CpuProtocolTest(ProtocolTestBase):
             r = self.server.call("load", dict(extra, model=missing, tier="reference"), id="ok%d" % i)
             self.assertError(r, "invalid_argument", "ok%d" % i)
             self.assertIn("not found", r["error"]["message"])
+        r = self.server.call("load", {"model": bundle, "tier": "reference", "mini_encoder_projection": missing}, id="me")
+        self.assertError(r, "invalid_argument", "me")
+        self.assertIn("mini_encoder_projection", r["error"]["message"])
         r = self.server.call("load", {"model": bundle, "tier": "high", "certificate_dirs": [missing] * 17,
                                       "dit_direct_io": "buffered", "te_host_pin": "off", "vram_budget_bytes": 1000},
                              id="17")
@@ -842,6 +891,13 @@ class CpuProtocolTest(ProtocolTestBase):
         base = {"prompt": "a cat", "output": os.path.join(self.tmp, "x.png")}
         ds = os.path.join(self.tmp, "dataspace.safetensors")
         write_dataspace(ds, [1000, 750, 500, 250])
+        # snapref.mode lives in generate's "snapref" object; the adapter only has to exist for the pre-check.
+        snap = os.path.join(self.tmp, "snapref.safetensors")
+        with open(snap, "wb") as f:
+            f.write(b"read by the adapter's load, not by the pre-check")
+        ref = os.path.join(self.tmp, "reference.png")
+        write_png(ref, 16, 16, lambda x, y: (0, 0, 0))
+        snap_base = dict(base, references={"images": [ref, ref]})
         # The component methods' names: run_begin's guidance and output, conditioning_import's dtype (no session).
         component = {"guidance": ("run_begin", {"rows": [{"conditioning": 1}]}),
                      "output": ("run_begin", {"rows": [{"conditioning": 1}]}),
@@ -857,6 +913,9 @@ class CpuProtocolTest(ProtocolTestBase):
                     r = self.server.call("load", dict({"model": missing, "tier": "high"}, **{param: v}), id=v)
                     self.assertError(r, "invalid_argument", v)
                     self.assertIn("not found", r["error"]["message"])
+                elif param == "snapref.mode":
+                    params = dict(snap_base, snapref={"adapter": snap, "mode": v})
+                    self.assertError(self.server.call("generate", params, id=v), "no_engine", v)
                 else:
                     extra = {"dataspace": ds} if v == "dataspace" else {}
                     self.assertError(self.server.call("generate", dict(base, **{param: v}, **extra), id=v), "no_engine", v)
@@ -866,7 +925,10 @@ class CpuProtocolTest(ProtocolTestBase):
             method, params = ("load", {"model": missing}) if param in load_params else ("generate", dict(base))
             if param in component:
                 method, params = component[param]
-            r = self.server.call(method, dict(params, **{param: "not-a-value"}), id=param)
+            if param == "snapref.mode":
+                r = self.server.call(method, dict(snap_base, snapref={"adapter": snap, "mode": "not-a-value"}), id=param)
+            else:
+                r = self.server.call(method, dict(params, **{param: "not-a-value"}), id=param)
             self.assertError(r, "invalid_params", param)
             self.assertEqual(r["error"]["message"], '"%s" must be %s' % (param, listed))
 
@@ -904,7 +966,7 @@ class CpuProtocolTest(ProtocolTestBase):
         self.assertEqual(r["tiers"], ["reference", "high"])
         self.assertEqual(set(r["tier_reasons"]), {"reference", "high", "turbo"})  # no auto, no certificates
         self.assertEqual(r["tier_reasons"]["reference"], "Reference tier: bf16 GEMMs, exact attention")
-        self.assertEqual(r["tier_reasons"]["high"], "High tier: bf16 GEMMs, 8-bit attention (q8_fp8; q8_fp16 on GPUs without FP8)")
+        self.assertEqual(r["tier_reasons"]["high"], "High tier: bf16 GEMMs, 8-bit attention required with a bf16 text encoder")
         self.assertIn("INT4", r["tier_reasons"]["turbo"])
         self.assertNotIn("control_kinds", r)
 

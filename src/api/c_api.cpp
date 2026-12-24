@@ -110,7 +110,7 @@ MI_LAYOUT(mi_probe_info, cublaslt_version, 592);
 MI_LAYOUT(mi_probe_info, _reserved1, 596);
 MI_LAYOUT(mi_probe_info, cublaslt_path, 600);
 MI_LAYOUT(mi_probe_info, cublaslt_error, 1112);
-static_assert(sizeof(mi_engine_params) == 160);
+static_assert(sizeof(mi_engine_params) == 168);
 MI_LAYOUT(mi_engine_params, struct_size, 0);
 MI_LAYOUT(mi_engine_params, model_path, 8);
 MI_LAYOUT(mi_engine_params, model_format, 16);
@@ -137,7 +137,8 @@ MI_LAYOUT(mi_engine_params, distill_dir, 128);  // the 1.0.0 layout ends here (1
 MI_LAYOUT(mi_engine_params, certificate_dirs, 136);
 MI_LAYOUT(mi_engine_params, certificate_dirs_count, 144);
 MI_LAYOUT(mi_engine_params, dit_direct_io, 152);
-MI_LAYOUT(mi_engine_params, te_host_pin, 156);
+MI_LAYOUT(mi_engine_params, te_host_pin, 156);  // the 2.0.0 layout ends here (160 bytes)
+MI_LAYOUT(mi_engine_params, mini_encoder_projection, 160);
 static_assert(sizeof(mi_progress) == 56);
 MI_LAYOUT(mi_progress, struct_size, 0);
 MI_LAYOUT(mi_progress, phase, 8);
@@ -148,7 +149,7 @@ MI_LAYOUT(mi_progress, step_seconds, 24);
 MI_LAYOUT(mi_progress, elapsed_seconds, 32);  // the 1.0.0 layout ends here (40 bytes)
 MI_LAYOUT(mi_progress, fraction, 40);
 MI_LAYOUT(mi_progress, eta_seconds, 48);
-static_assert(sizeof(mi_gen_params) == 464);
+static_assert(sizeof(mi_gen_params) == 496);
 MI_LAYOUT(mi_gen_params, struct_size, 0);
 MI_LAYOUT(mi_gen_params, prompt, 8);
 MI_LAYOUT(mi_gen_params, negative_prompt, 16);
@@ -209,17 +210,22 @@ MI_LAYOUT(mi_gen_params, _reserved4, 364);
 MI_LAYOUT(mi_gen_params, step_cache_threshold, 368);  // the 2.0.0 layout ends here (376 bytes)
 MI_LAYOUT(mi_gen_params, reference_images, 376);
 MI_LAYOUT(mi_gen_params, reference_images_count, 384);
+MI_LAYOUT(mi_gen_params, reference_max_edge, 392);
+MI_LAYOUT(mi_gen_params, _reserved5, 396);
+MI_LAYOUT(mi_gen_params, lora_placement, 400);
+MI_LAYOUT(mi_gen_params, _reserved6, 404);
 MI_LAYOUT(mi_gen_params, vision_images, 408);
 MI_LAYOUT(mi_gen_params, vision_images_count, 416);
 MI_LAYOUT(mi_gen_params, vision_max_pixels, 424);
 MI_LAYOUT(mi_gen_params, vision_weight, 432);
 MI_LAYOUT(mi_gen_params, vision_in_negative, 440);
+MI_LAYOUT(mi_gen_params, _reserved7, 444);
 MI_LAYOUT(mi_gen_params, vision_start, 448);
-MI_LAYOUT(mi_gen_params, vision_stop, 456);
-MI_LAYOUT(mi_gen_params, reference_max_edge, 392);
-MI_LAYOUT(mi_gen_params, _reserved5, 396);
-MI_LAYOUT(mi_gen_params, lora_placement, 400);
-MI_LAYOUT(mi_gen_params, _reserved6, 404);
+MI_LAYOUT(mi_gen_params, vision_stop, 456);  // the 2.3.0 layout ends here (464 bytes)
+MI_LAYOUT(mi_gen_params, snapref_adapter, 464);
+MI_LAYOUT(mi_gen_params, snapref_mode, 472);
+MI_LAYOUT(mi_gen_params, snapref_strength, 480);
+MI_LAYOUT(mi_gen_params, snapref_fidelity, 488);
 static_assert(sizeof(mi_reference_image) == 24);  // array element: no struct_size, frozen
 MI_LAYOUT(mi_reference_image, image, 0);
 MI_LAYOUT(mi_reference_image, image_path, 8);
@@ -509,11 +515,13 @@ static_assert(MI_LATENT_CHANNELS == mi::moss_dit::kLatentChannels && MI_TEXT_DIM
 // its prefix over the defaults.
 constexpr std::size_t kEngineParamsSizes[] = {offsetof(mi_engine_params, dit_file),
                                                offsetof(mi_engine_params, time_embedding_file),
-                                               offsetof(mi_engine_params, certificate_dirs), sizeof(mi_engine_params)};
+                                               offsetof(mi_engine_params, certificate_dirs),
+                                               offsetof(mi_engine_params, mini_encoder_projection),
+                                               sizeof(mi_engine_params)};
 constexpr std::size_t kGenParamsSizes[] = {offsetof(mi_gen_params, scheduler), offsetof(mi_gen_params, init_image),
                                             offsetof(mi_gen_params, control_adapter), offsetof(mi_gen_params, reference_images),
                                             offsetof(mi_gen_params, vision_images), offsetof(mi_gen_params, vision_start),
-                                            sizeof(mi_gen_params)};
+                                            offsetof(mi_gen_params, snapref_adapter), sizeof(mi_gen_params)};
 // Output structs that grew: mi_timings (0.1.0: 104 bytes, 1.0.0: 128), mi_probe_info (0.2.0: 576 bytes).
 constexpr std::size_t kTimingsSizes[] = {offsetof(mi_timings, vae_encoder_load_s), offsetof(mi_timings, lora_load_s),
                                          sizeof(mi_timings)};
@@ -527,6 +535,8 @@ constexpr std::size_t kAccelInfoSizes[] = {offsetof(mi_accel_info, step_cache_th
 static_assert(kEngineParamsSizes[2] == 136 && kTimingsSizes[1] == 128 && kMemoryStatsSizes[0] == 56 &&
                   kAccelInfoSizes[0] == 24,
               "the earlier layouts");
+static_assert(kEngineParamsSizes[3] == 160 && kGenParamsSizes[6] == 464 && kGenParamsSizes[7] == 496,
+              "the 2.3.0 layouts and the 2.4.0 additions");
 static_assert(kEngineParamsSizes[0] == 80 && kGenParamsSizes[0] == 168 && kTimingsSizes[0] == 104, "the 0.1.0 layouts");
 static_assert(kProbeInfoSizes[0] == 576, "the 0.2.0 mi_probe_info");
 static_assert(kEngineParamsSizes[1] == 120 && kGenParamsSizes[1] == 240, "the first 0.2.0 layouts");
@@ -699,6 +709,8 @@ mi_gen_params gen_params_defaults(std::size_t size = sizeof(mi_gen_params)) {
   p.denoise_strength = -1.0;  // unset
   p.vision_weight = 1.0;
   p.vision_stop = 1.0;
+  p.snapref_strength = 1.0;
+  p.snapref_fidelity = 1.0;
   p.hires_strength = 0.45;
   p.mask_encoding = MI_MASK_U8;
   p.resize = MI_RESIZE_CROP;
@@ -892,7 +904,7 @@ uint32_t mi_capabilities(void) {
          MI_CAP_DISTILL | MI_CAP_SYSTEM_CUDA | MI_CAP_CONTROL | MI_CAP_ACCEL | MI_CAP_PRELOAD | MI_CAP_RELEASE |
          MI_CAP_TE_HOST_PIN | MI_CAP_PROGRESS_FRACTION | MI_CAP_INSPECT |
          MI_CAP_COMPONENTS | MI_CAP_REFERENCE_IMAGES | MI_CAP_CHECK | MI_CAP_VISION_REFERENCES |
-         MI_CAP_VISION_GUIDANCE;  // MI_CAP_CERTIFICATE_DIRS: reserved since 2.0
+         MI_CAP_VISION_GUIDANCE | MI_CAP_SNAPREF | MI_CAP_MINI_ENCODER;  // MI_CAP_CERTIFICATE_DIRS: reserved since 2.0
 }
 
 mi_status mi_probe(mi_probe_info* info) {

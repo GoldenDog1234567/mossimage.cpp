@@ -278,7 +278,7 @@ TEST(CApiInspect, Bf16Dit) {
   EXPECT_EQ(rep.info.tiers, bit(MI_TIER_REFERENCE) | bit(MI_TIER_HIGH));
   EXPECT_EQ(rep.tier_reason(MI_TIER_REFERENCE), "Reference tier: bf16 GEMMs, exact attention");
   EXPECT_NE(rep.tier_reason(MI_TIER_AUTO).find("reserved since 2.0"), std::string::npos) << rep.tier_reason(MI_TIER_AUTO);
-  EXPECT_NE(rep.tier_reason(MI_TIER_HIGH).find("bf16 GEMMs, 8-bit attention (q8_fp8; q8_fp16 on GPUs without FP8)"), std::string::npos);
+  EXPECT_EQ(rep.tier_reason(MI_TIER_HIGH), "High tier: bf16 GEMMs, 8-bit attention required with a bf16 text encoder");
   EXPECT_NE(rep.tier_reason(MI_TIER_TURBO).find("tier turbo runs an INT4 ConvRot DiT"), std::string::npos);
   EXPECT_EQ(rep.info.lora_adapters, 0);
   EXPECT_EQ(rep.info.control_kind_count, 0);
@@ -296,7 +296,8 @@ TEST(CApiInspect, QuantizedDits) {
     EXPECT_EQ(rep.info.tiers, bit(MI_TIER_HIGH));
     EXPECT_NE(rep.tier_reason(MI_TIER_REFERENCE).find("quantized"), std::string::npos)
         << rep.tier_reason(MI_TIER_REFERENCE);
-    EXPECT_EQ(rep.tier_reason(MI_TIER_HIGH), "High tier: INT8 ConvRot GEMMs, 8-bit attention (q8_fp8; q8_fp16 on GPUs without FP8)");
+    EXPECT_EQ(rep.tier_reason(MI_TIER_HIGH),
+              "High tier: INT8 ConvRot GEMMs, attention defaults to exact before Ampere, q8_fp8 or q8_fp16 otherwise");
     EXPECT_NE(rep.tier_reason(MI_TIER_AUTO).find("reserved since 2.0"), std::string::npos)
         << rep.tier_reason(MI_TIER_AUTO);
   }
@@ -473,8 +474,7 @@ TEST(CApiInspect, Nvfp4Dit) {
     EXPECT_EQ(rep.text(MI_FILE_TEXT_QUANTIZATION), "nvfp4");
     EXPECT_EQ(rep.info.tiers, 1u << MI_TIER_TURBO);
     EXPECT_NE(note.find("compute capability 12.0"), std::string::npos) << note;
-    EXPECT_EQ(rep.tier_reason(MI_TIER_TURBO),
-              "Turbo tier: NVFP4 GEMMs, 8-bit attention (q8_fp8; q8_fp16 on GPUs without FP8) (RTX 50 only)");
+    EXPECT_EQ(rep.tier_reason(MI_TIER_TURBO), "Turbo tier: NVFP4 GEMMs, q8_fp8 attention (RTX 50 only)");
   } else {
     EXPECT_NE(note.find("NVFP4"), std::string::npos) << note;
     EXPECT_NE(note.find("INT8"), std::string::npos) << note;

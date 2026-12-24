@@ -65,8 +65,9 @@ enum class AttentionMode {
   kQ8Fp16F32Acc,  //   fp16, fp32 accumulation
   kQ8Fp8,         //   e4m3, fp16 accumulation per tile flushed into fp32 (SageAttention2++; the High tier's default)
   kQ8Fp8F32Acc,   //   e4m3, fp32 accumulation
+  kQ8Dp4a,        //   Pascal sm_61/62: fp32 probabilities and accumulation, bf16 V
 };
-// "exact", "q8_fp16", "q8_fp16_f32acc", "q8_fp8", "q8_fp8_f32acc" (the report's tokens).
+// "exact", "q8_fp16", "q8_fp16_f32acc", "q8_fp8", "q8_fp8_f32acc", "q8_dp4a" (the report's tokens).
 const char* attention_mode_name(AttentionMode m);
 // One of those names, or "q8" (= q8_fp8); throws std::invalid_argument otherwise.
 AttentionMode parse_attention_mode(std::string_view name);

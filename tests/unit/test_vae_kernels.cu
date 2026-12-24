@@ -23,6 +23,7 @@
 
 #include "core/cuda_check.h"
 #include "core/tensor.h"
+#include "kernels/sm75/sm75.h"
 #include "kernels/vae/vae_kernels.h"
 #include "reference_gpu.h"
 #include "util/npy.h"
@@ -272,15 +273,19 @@ TEST_P(VaeConv, MatchesTorchTf32) {
     mi::vae::conv2d(x.t, w.t, bias.t, &res.t, res.t, ws.get(), ws_bytes, nullptr);
     EXPECT_EQ(download<float>(res), got);
   }
-  // Same TF32 rounding and accumulation order as cuDNN (bit-identical on most cases): far tighter than the
-  // ~3e-4 TF32-vs-fp32 gap, so a change of rounding mode or tile order shows up here.
-  // Off sm_89 cuDNN runs another TF32 algorithm (sm_120: 1.2e-5 to 8.6e-5, the same against torch run there), while the
-  // error against strict fp32 below stays at the reference's level.
-  EXPECT_LT(tf32.rel, mi::testing::on_reference_gpu() ? 1e-5 : 1.5e-4);
   EXPECT_GE(f32.cos, 0.99999);
   EXPECT_GE(full.cos, 0.99999);
-  // Our TF32 error sits at the reference's own TF32 noise level: max error vs strict fp32 below 1e-3 of the range.
-  EXPECT_LT(full.rel, 1e-3);
+  if (mi::kernels::sm75::fp16_weights()) {
+    // The SIMT path keeps FP32 operands. Compare to strict torch FP32 and the full direct-conv oracle;
+    // the TF32 vectors differ from the FP32 vectors by ~3e-4 even before running this kernel.
+    EXPECT_LT(f32.rel, 1e-5);
+    EXPECT_LT(full.rel, 1e-5);
+  } else {
+    // Same TF32 rounding and accumulation order as cuDNN on sm_89. Off sm_89 cuDNN runs another
+    // TF32 algorithm (sm_120: 1.2e-5 to 8.6e-5); the strict FP32 comparison includes TF32 noise.
+    EXPECT_LT(tf32.rel, mi::testing::on_reference_gpu() ? 1e-5 : 1.5e-4);
+    EXPECT_LT(full.rel, 1e-3);
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(Decoder, VaeConv, ::testing::Range(0, static_cast<int>(std::size(kConvCases))),
@@ -302,6 +307,7 @@ class VaeConvBf16 : public ::testing::TestWithParam<int> {};
 
 TEST_P(VaeConvBf16, MatchesFp32MathOnBf16Inputs) {
   REQUIRE_WEIGHTS();
+  if (mi::kernels::sm75::fp16_weights()) GTEST_SKIP() << "SIMT VAE convolutions are fp32-only";
   const int bi = GetParam();
   const Bf16Case& bc = kBf16Cases[bi];
   int k = 0, c = 0, r = 0;
@@ -351,6 +357,7 @@ TEST(VaeConvTiles, InteriorBitIdenticalToWholeTensor) {
                         {DType::kF32, 96, 3, 3, false},  {DType::kBF16, 96, 96, 3, true}, {DType::kBF16, 192, 96, 1, false}};
   const int h = 37, w = 45;
   for (const Case& cs : cases) {
+    if (cs.dt == DType::kBF16 && mi::kernels::sm75::fp16_weights()) continue;  // SIMT VAE is fp32-only
     const std::size_t es = cs.dt == DType::kF32 ? 4 : 2;
     const auto raw = [&](std::uint32_t seed, std::size_t n) {
       const auto v = synth_normal(seed, n);

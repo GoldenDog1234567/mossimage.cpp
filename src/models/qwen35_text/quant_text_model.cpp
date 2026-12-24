@@ -31,6 +31,18 @@ weights::IndexedTensor renamed(weights::IndexedTensor t, std::string name) {
   return t;
 }
 
+quant::QuantModel open_student(const std::filesystem::path& path) {
+  const weights::SafetensorsFile file(path);
+  for (const char* key : {"model.language_model.embed_tokens.weight", "language_model.embed_tokens.weight", "model.embed_tokens.weight"}) {
+    const auto* t = file.find(key);
+    if (t != nullptr && t->shape.size() == 2 && t->shape[0] == 248320 &&
+        (t->shape[1] == 1024 || t->shape[1] == 2048 || t->shape[1] == 2560)) {
+      return quant::open_mini_text_model(file, static_cast<int>(t->shape[1]));
+    }
+  }
+  fail("Mini Encoder needs a Qwen3.5 0.8B, 2B or 4B student checkpoint");
+}
+
 }  // namespace
 
 const char* precision_name(Precision p) {
@@ -43,7 +55,14 @@ const char* precision_name(Precision p) {
 }
 
 QuantTextModel::QuantTextModel(const std::filesystem::path& path)
-    : model_(quant::open_quant_model(path, quant::ModelKind::kTextEncoder)) {
+    : QuantTextModel(quant::open_quant_model(path, quant::ModelKind::kTextEncoder)) {}
+
+QuantTextModel::QuantTextModel(const std::filesystem::path& path, const std::filesystem::path& projection)
+    : QuantTextModel(open_student(path)) {
+  projection_ = std::make_unique<MiniProjection>(projection, shape());
+}
+
+QuantTextModel::QuantTextModel(quant::QuantModel model) : model_(std::move(model)) {
   if (model_.kind != quant::ModelKind::kTextEncoder) fail("not a text encoder file");
   std::map<std::string, weights::WeightGroup> groups;
   auto put = [&](weights::IndexedTensor t) {

@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "core/cuda_check.h"
+#include "kernels/sm75/sm75.h"
 #include "kernels/vae/encoder_kernels.h"
 #include "kernels/vae/attention.h"
 #include "models/flux2_vae_encoder/flux2_vae_encoder.h"
@@ -124,6 +125,8 @@ std::vector<float> synth(std::uint32_t seed, std::size_t n, float amp) {
 // Stride-2 downsample conv on synthetic NHWC data vs an fp64 host conv (zero pad of one row/column at the bottom/right);
 // row bands are bit-identical to the whole-tensor call.
 TEST(VaeEncoderKernels, DownsampleConvMatchesFp64AndBandsAreBitIdentical) {
+  // The pre-Ampere SIMT kernel accumulates the whole 3x3 dot product in one FP32 chain.
+  const double max_rel = mi::kernels::sm75::fp16_weights() ? 3e-6 : 2e-6;
   struct Case {
     std::int64_t h, w, c;
   };
@@ -168,7 +171,7 @@ TEST(VaeEncoderKernels, DownsampleConvMatchesFp64AndBandsAreBitIdentical) {
     const Stats x64 = compare(y64, got);
     print_stats("conv2d_down", name + " kTf32x3 vs fp64", x64);
     EXPECT_GE(x64.cosine, 0.99999999);
-    EXPECT_LE(x64.max_rel, 2e-6);
+    EXPECT_LE(x64.max_rel, max_rel);
 
     // Bands: output rows [i0, i1) from input rows [2 i0, min(h, 2 i1 + 1)) equal the whole call bit for bit.
     std::vector<float> banded(got.size());
@@ -188,8 +191,11 @@ TEST(VaeEncoderKernels, DownsampleConvMatchesFp64AndBandsAreBitIdentical) {
 
 // Stride-1 conv, both kernel sizes, with a residual: 3xTF32 vs an fp64 host conv ("same" zero padding).
 TEST(VaeEncoderKernels, Tf32x3ConvMatchesFp64) {
-  const std::int64_t h = 9, w = 13, c = 68, k = 64;
-  for (const int r : {3, 1}) {
+  const std::int64_t h = 9, w = 13, k = 64;
+  // Exercise both full and partial input-channel tiles with an in-place residual.
+  struct Case { int r, c; };
+  for (const auto [r, c] : {Case{3, 68}, Case{1, 68}, Case{3, 96}, Case{1, 96}}) {
+    SCOPED_TRACE(::testing::Message() << "R=" << r << ", C=" << c);
     std::vector<float> x(static_cast<std::size_t>(h * w * c)), wt(static_cast<std::size_t>(k * r * r * c)), b(k),
         res(static_cast<std::size_t>(h * w * k));
     for (std::size_t i = 0; i < x.size(); ++i) x[i] = std::sin(0.71f * static_cast<float>(i)) * 2.0f;

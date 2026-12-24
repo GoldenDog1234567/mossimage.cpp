@@ -49,10 +49,6 @@ struct Layout {
 Layout layout(Variant var, std::int64_t total_q, std::int64_t total_k, int batch, int max_seqlen, int heads, int kv_heads) {
   Layout l{};
   const auto n = [](std::int64_t v) { return static_cast<std::size_t>(v); };
-  l.padded_k = (total_k + std::int64_t{kCtaK} * batch + kCtaK - 1) / kCtaK * kCtaK;
-  l.q_blocks = (max_seqlen + kCtaQ - 1) / kCtaQ * (kCtaQ / warp_q(var));
-  l.k_blocks = (max_seqlen + kCtaK - 1) / kCtaK;
-  l.chunks = (max_seqlen + kStatsChunk - 1) / kStatsChunk;
   std::size_t at = 0;
   const auto take = [&](std::size_t bytes) {
     const std::size_t off = at;
@@ -61,6 +57,17 @@ Layout layout(Variant var, std::int64_t total_q, std::int64_t total_k, int batch
   };
   l.q_i8 = take(n(total_q) * n(heads) * kHeadDim);
   l.k_i8 = take(n(total_k) * n(kv_heads) * kHeadDim);
+  if (var == Variant::kInt8Dp4a) {
+    l.q_scale = take(n(total_q) * n(heads) * sizeof(float));
+    l.k_scale = take(n(total_k) * n(kv_heads) * sizeof(float));
+    l.k_mean = take(n(batch) * n(kv_heads) * kHeadDim * sizeof(float));
+    l.total = at;
+    return l;
+  }
+  l.padded_k = (total_k + std::int64_t{kCtaK} * batch + kCtaK - 1) / kCtaK * kCtaK;
+  l.q_blocks = (max_seqlen + kCtaQ - 1) / kCtaQ * (kCtaQ / warp_q(var));
+  l.k_blocks = (max_seqlen + kCtaK - 1) / kCtaK;
+  l.chunks = (max_seqlen + kStatsChunk - 1) / kStatsChunk;
   l.v = take(is_fp8(var) ? n(kv_heads) * kHeadDim * n(l.padded_k) : n(total_k) * n(kv_heads) * kHeadDim * 2);
   l.q_scale = take(n(batch) * n(heads) * n(l.q_blocks) * 4);
   l.k_scale = take(n(batch) * n(kv_heads) * n(l.k_blocks) * 4);
@@ -95,7 +102,7 @@ void check_cu_seqlens(const Tensor& t, const char* name) {
 }
 
 // Why variant `v` cannot run on device `device` (see attention_q8.h), or kOk. Cached per (device, variant).
-enum class Support : int { kUnknown = 0, kOk, kOldDevice, kOldCompiler, kNoImage };
+enum class Support : int { kUnknown = 0, kOk, kOldDevice, kOldCompiler, kNoImage, kNoPascalDp4a };
 constexpr int kMaxDevices = 64;
 
 int device_cc(int device) {
@@ -114,18 +121,27 @@ int image_cc(Variant v) {
     case Variant::kInt8Fp16F32Acc: return detail::int8_fp16_kernel_arch(true);
     case Variant::kInt8Fp8: return detail::int8_fp8_kernel_arch(false);
     case Variant::kInt8Fp8F32Acc: return detail::int8_fp8_kernel_arch(true);
+    case Variant::kInt8Dp4a: break;  // Separate object target; see support().
   }
   return 0;
 }
 
 Support support(int device, Variant v) {
-  static std::array<std::array<std::atomic<int>, 4>, kMaxDevices> cache{};
+  constexpr int kVariants = static_cast<int>(Variant::kInt8Dp4a) + 1;
+  static std::array<std::array<std::atomic<int>, kVariants>, kMaxDevices> cache{};
   const bool cached = device >= 0 && device < kMaxDevices;
   if (cached) {
     if (const int c = cache[device][static_cast<int>(v)].load(); c != 0) return static_cast<Support>(c);
   }
   Support r = Support::kOk;
-  if (device_cc(device) < need_cc(v)) {
+  if (v == Variant::kInt8Dp4a) {
+#if MOSSINFER_HAVE_SM60
+    const int cc = device_cc(device);
+    if (cc != 61 && cc != 62) r = Support::kNoPascalDp4a;
+#else
+    r = Support::kNoPascalDp4a;
+#endif
+  } else if (device_cc(device) < need_cc(v)) {
     r = Support::kOldDevice;
   } else if (v == Variant::kInt8Fp8 && !detail::int8_fp8_f16_accum_compiled()) {
     r = Support::kOldCompiler;
@@ -144,6 +160,8 @@ void require_supported(int device, Variant v) {
   switch (support(device, v)) {
     case Support::kOk:
     case Support::kUnknown: return;
+    case Support::kNoPascalDp4a:
+      throw std::runtime_error(who + " requires Pascal sm_61/62 and a build with MOSSINFER_SM60=ON");
     case Support::kOldDevice:
       throw std::runtime_error(who + " needs compute capability >= " + need + ", device " + std::to_string(device) +
                                " is " + cc_string(device_cc(device)));
@@ -187,6 +205,7 @@ const char* variant_name(Variant v) {
     case Variant::kInt8Fp16F32Acc: return "int8_fp16_f32acc";
     case Variant::kInt8Fp8: return "int8_fp8";
     case Variant::kInt8Fp8F32Acc: return "int8_fp8_f32acc";
+    case Variant::kInt8Dp4a: return "int8_dp4a";
   }
   return "?";
 }
@@ -205,14 +224,18 @@ float effective_v_range(const Options& o) {
 
 std::size_t attention_q8_workspace_bytes(const Options& o, std::int64_t total_q, std::int64_t total_k, int batch,
                                          int max_seqlen, int num_heads, int num_kv_heads) {
-  if (turing_q8_kernel()) return kernels::sm75::q8_workspace_bytes(total_q, total_k, num_heads, num_kv_heads);
+  if (o.variant != Variant::kInt8Dp4a && turing_q8_kernel()) {
+    return kernels::sm75::q8_workspace_bytes(total_q, total_k, num_heads, num_kv_heads);
+  }
   return layout(o.variant, total_q, total_k, batch, max_seqlen, num_heads, num_kv_heads).total;
 }
 
 void attention_q8(const Options& o, const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& out,
                   const Tensor& cu_seqlens_q, const Tensor& cu_seqlens_k, int max_seqlen, float scale, void* workspace,
                   std::size_t workspace_bytes, cudaStream_t stream, const QkNormRope* norm_rope) {
-  const bool turing = turing_q8_kernel();
+  const bool dp4a = o.variant == Variant::kInt8Dp4a;
+  const bool turing = !dp4a && turing_q8_kernel();
+  require(!dp4a || norm_rope == nullptr, "int8_dp4a needs separate QK norm and RoPE");
   if (turing) {
     if (o.variant != Variant::kInt8Fp16 && o.variant != Variant::kInt8Fp16F32Acc) {
       throw std::runtime_error("attention_q8: the sm_75 build runs the fp16-accumulation variants only");
@@ -234,7 +257,7 @@ void attention_q8(const Options& o, const Tensor& q, const Tensor& k, const Tens
   require(k.dim(2) == head_dim && v.dim(0) == total_k && v.dim(1) == kv_heads && v.dim(2) == head_dim,
           "k and v must both be [total_k, num_kv_heads, head_dim]");
   require(out.dim(0) == total_q && out.dim(1) == heads && out.dim(2) == head_dim, "out must have q's shape");
-  require(kv_heads > 0 && heads % kv_heads == 0, "num_heads must be a multiple of num_kv_heads");
+  require(heads > 0 && kv_heads > 0 && heads % kv_heads == 0, "num_heads must be a positive multiple of num_kv_heads");
   require(heads <= kMaxGridYz, "num_heads must be <= 65535 (grid y)");
   require(cu_seqlens_k.dim(0) == cu_seqlens_q.dim(0), "cu_seqlens_q and cu_seqlens_k must have equal batch");
   require(cu_seqlens_q.dim(0) - 1 <= kMaxGridYz, "batch must be <= 65535 (grid z)");
@@ -302,7 +325,7 @@ void attention_q8(const Options& o, const Tensor& q, const Tensor& k, const Tens
   // Debug checks: max|V| against the fp16 PV limits (attention_q8.h), measured by the statistics pass. Skipped while
   // the stream is captured (the copy and sync would invalidate the capture), as validate_cu_seqlens.
   bool check_v = false;
-  if (!is_fp8(o.variant) && varlen_debug_checks()) {
+  if (!dp4a && !is_fp8(o.variant) && varlen_debug_checks()) {
     cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
     MI_CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
     check_v = capture == cudaStreamCaptureStatusNone;
@@ -325,18 +348,24 @@ void attention_q8(const Options& o, const Tensor& q, const Tensor& k, const Tens
   pp.heads = static_cast<int>(heads);
   pp.kv_heads = static_cast<int>(kv_heads);
   pp.max_seqlen = max_seqlen;
+  pp.q_i8 = reinterpret_cast<std::int8_t*>(base + l.q_i8);
+  pp.k_i8 = reinterpret_cast<std::int8_t*>(base + l.k_i8);
+  pp.q_scale = reinterpret_cast<float*>(base + l.q_scale);
+  pp.k_scale = reinterpret_cast<float*>(base + l.k_scale);
+  pp.k_mean = reinterpret_cast<float*>(base + l.k_mean);
+#if MOSSINFER_HAVE_SM60
+  if (dp4a) {
+    detail::run_dp4a(pp, out.data, out.stride[0], out.stride[1], scale, stream, g_prepass_event.load());
+    return;
+  }
+#endif
   pp.warp_q = warp_q(o.variant);
   pp.fp8 = is_fp8(o.variant);
   pp.v_amax = check_v;
   pp.v_range = pp.fp8 ? v_range : 1.f;
   pp.padded_k = l.padded_k;
   pp.chunks = l.chunks;
-  pp.q_i8 = reinterpret_cast<std::int8_t*>(base + l.q_i8);
-  pp.k_i8 = reinterpret_cast<std::int8_t*>(base + l.k_i8);
   pp.v_out = base + l.v;
-  pp.q_scale = reinterpret_cast<float*>(base + l.q_scale);
-  pp.k_scale = reinterpret_cast<float*>(base + l.k_scale);
-  pp.k_mean = reinterpret_cast<float*>(base + l.k_mean);
   pp.v_scale = reinterpret_cast<float*>(base + l.v_scale);
   pp.v_recp = reinterpret_cast<float*>(base + l.v_recp);
   pp.part_sum = reinterpret_cast<float*>(base + l.part_sum);
@@ -398,6 +427,7 @@ void attention_q8(const Options& o, const Tensor& q, const Tensor& k, const Tens
     case Variant::kInt8Fp16F32Acc: detail::run_int8_fp16(ap, true, stream); break;
     case Variant::kInt8Fp8: detail::run_int8_fp8(ap, false, stream); break;
     case Variant::kInt8Fp8F32Acc: detail::run_int8_fp8(ap, true, stream); break;
+    case Variant::kInt8Dp4a: throw std::logic_error("attention_q8: missed Pascal dispatch");
   }
 }
 

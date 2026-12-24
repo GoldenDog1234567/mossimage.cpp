@@ -21,19 +21,28 @@ if(_mi_sm75_sources)
   unset(_mi_core_sources)
 
   set(_mi_sm75_present TRUE)
-  if(MOSSINFER_SM70)
-    # Conversion and VAE decode are SIMT; share their source with Volta without compiling Turing MMA for sm_70.
+  if(MOSSINFER_SM70 OR MOSSINFER_SM60)
+    # Conversion and VAE are SIMT and can be shared without compiling Turing MMA for older GPUs.
     set(_mi_sm7x_sources ${_mi_sm75_sources})
     list(FILTER _mi_sm7x_sources INCLUDE REGEX "/(convert|vae_sm75)\\.cu$")
     if(_mi_sm7x_sources)
       list(REMOVE_ITEM _mi_sm75_sources ${_mi_sm7x_sources})
       add_library(mossinfer_sm7x OBJECT ${_mi_sm7x_sources})
-      set_target_properties(mossinfer_sm7x PROPERTIES CUDA_ARCHITECTURES "70-real;75-real"
+      set(_mi_compat_archs 75-real)
+      if(MOSSINFER_SM70)
+        list(PREPEND _mi_compat_archs 70-real)
+      endif()
+      if(MOSSINFER_SM60)
+        list(PREPEND _mi_compat_archs 60-real)
+        target_compile_definitions(mossinfer_sm7x PRIVATE MOSSINFER_HAVE_SM60=1)
+      endif()
+      set_target_properties(mossinfer_sm7x PROPERTIES CUDA_ARCHITECTURES "${_mi_compat_archs}"
                             POSITION_INDEPENDENT_CODE ON CUDA_SEPARABLE_COMPILATION OFF
                             CUDA_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
       target_include_directories(mossinfer_sm7x PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src)
       target_compile_options(mossinfer_sm7x PRIVATE --expt-relaxed-constexpr -lineinfo ${MOSSINFER_CUDA_HOST_WARN})
       target_sources(mossinfer_core PRIVATE $<TARGET_OBJECTS:mossinfer_sm7x>)
+      unset(_mi_compat_archs)
     endif()
     unset(_mi_sm7x_sources)
   endif()
@@ -56,7 +65,7 @@ if(_mi_sm75_sources)
   endif()
 endif()
 
-if((MOSSINFER_SM75 OR MOSSINFER_SM70) AND _mi_sm75_present)
+if((MOSSINFER_SM75 OR MOSSINFER_SM70 OR MOSSINFER_SM60) AND _mi_sm75_present)
   # Portable kernels: pure SIMT translation units (no cp.async, no tensor-core asm, no CUTLASS), which run unchanged on
   # Turing but were only compiled for the core's sm_80+ list. They are built for sm_75 too, in their own OBJECT library
   # (the core keeps its list, so the mixed-precision kernels around them never see --arch=sm_75).
@@ -76,9 +85,12 @@ if((MOSSINFER_SM75 OR MOSSINFER_SM70) AND _mi_sm75_present)
       src/kernels/vae/elementwise.cu
       src/kernels/vae/encoder_elementwise.cu
       src/kernels/vae/group_norm.cu
+      src/kernels/vision/vision.cu
       src/models/flux2_vae/torch_group_norm.cu
       src/models/latent_preview/latent_preview.cu
       src/models/moss_dit/dit_kernels.cu
+      src/models/moss_dit/snapref.cu
+      src/models/qwen35_text/mini_projection.cu
       src/pipeline/accel/accel_kernels.cu
       src/pipeline/samplers/sampler_kernels.cu
       src/pipeline/samplers/torch_cuda_randn.cu)
@@ -93,9 +105,15 @@ if((MOSSINFER_SM75 OR MOSSINFER_SM70) AND _mi_sm75_present)
     list(REMOVE_ITEM _mi_core_sources ${_mi_portable_present})
     set_property(TARGET mossinfer_core PROPERTY SOURCES ${_mi_core_sources})
     unset(_mi_core_sources)
-    set(_mi_portable_archs 75-real ${CMAKE_CUDA_ARCHITECTURES})
+    set(_mi_portable_archs ${CMAKE_CUDA_ARCHITECTURES})
+    if(MOSSINFER_SM75 OR MOSSINFER_SM70)
+      list(PREPEND _mi_portable_archs 75-real)
+    endif()
     if(MOSSINFER_SM70)
       list(PREPEND _mi_portable_archs 70-real)
+    endif()
+    if(MOSSINFER_SM60)
+      list(PREPEND _mi_portable_archs 60-real)
     endif()
     list(REMOVE_DUPLICATES _mi_portable_archs)
     add_library(mossinfer_sm75_portable OBJECT ${_mi_portable_present})
@@ -118,12 +136,14 @@ if((MOSSINFER_SM75 OR MOSSINFER_SM70) AND _mi_sm75_present)
   # src/backend/probe.h: the minimum compute capability and the architecture list this build accepts. Defined on the
   # sources that read it rather than on the whole target, so a build without MOSSINFER_SM75 keeps its old objects and
   # adding the option only recompiles the dispatchers.
-  set_property(SOURCE ${CMAKE_SOURCE_DIR}/src/backend/probe.cpp
+  if(MOSSINFER_SM75 OR MOSSINFER_SM70)
+    set_property(SOURCE ${CMAKE_SOURCE_DIR}/src/backend/probe.cpp
                       ${CMAKE_SOURCE_DIR}/src/kernels/attention/flash_attention.cu
                       ${CMAKE_SOURCE_DIR}/src/kernels/basic/gemm.cpp
                       ${CMAKE_SOURCE_DIR}/src/kernels/gdn/chunk_rule.cu
                APPEND PROPERTY COMPILE_DEFINITIONS MOSSINFER_HAVE_SM75=1)
-  message(STATUS "SM75: compute capability 7.5 accepted")
+    message(STATUS "SM75: compute capability 7.5 accepted")
+  endif()
 
   # Bring-up harness (not installed): the engine's GPU tests compile their reference kernels for the build's CUDA
   # architectures, so a Turing device cannot run them; this tool builds its own host reference.

@@ -28,13 +28,11 @@ bool available();
 // True when `major` needs them (compute capability < 8).
 bool needed(int major);
 
-// True when bf16 GEMM weights must be stored fp16: this build has the sm_75 kernels and the current device is compute
-// capability 7.x (the fp16 GEMM path in kernels/basic/gemm.cpp). Cached per device.
+// True when GEMM weights must be stored fp16 (the pre-Ampere path in kernels/basic/gemm.cpp).
 bool fp16_weights();
 
-// True when the current device runs the sm_75 kernel family (compute capability 7.x): the host dispatchers in the sm_80
-// translation units branch on this.
-inline bool turing() { return fp16_weights(); }
+int current_compute_major();  // cached per device; 0 when unavailable
+inline bool turing() { return current_compute_major() == 7; }
 
 // Converts a bf16 GEMM weight to fp16 in place and marks the view kF16. No-op when fp16_weights() is false or the
 // tensor is already fp16; throws std::logic_error for any other dtype. For resident weights (converted once).

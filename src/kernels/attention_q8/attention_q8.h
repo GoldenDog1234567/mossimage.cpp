@@ -2,7 +2,11 @@
 // thu-ml/SageAttention (third_party/sageattention, Apache-2.0) behind plain C++ launchers. Lossy by design: it is an
 // opt-in accelerator, never the exact path (kernels/attention/flash_attention.h is).
 //
-// Every variant quantizes QK^T to INT8: Q per warp of rows (WARP_Q rows of a 128-row CTA tile), K per 64-key block
+// Pascal sm_61/62 has a separate, explicit kInt8Dp4a path: signed INT8 Q and centered K per (token, head),
+// DP4A with int32 sums, fp32 softmax and weighted sum over the original bf16 V. Its workspace holds only Q/K
+// codes, their per-row fp32 scales and the per-sequence, per-head fp32 K mean. Run QK norm and RoPE separately.
+//
+// The sm_80+ variants quantize QK^T to INT8: Q per warp of rows (WARP_Q rows of a 128-row CTA tile), K per 64-key block
 // after smoothing (each sequence's per-head mean of K is subtracted first: softmax is invariant to it, and it removes
 // the shared offset that would otherwise eat INT8 range), int32 accumulation. (Upstream's finer per-thread Q/K scales
 // were measured on the DiT's activations: no consistent accuracy gain, 3-9% slower attention kernel.) P·V then runs
@@ -16,7 +20,8 @@
 //   kInt8Fp8F32Acc   e4m3 P and V with fp32 accumulation (SageAttention2 "fp32+fp32")
 //
 // Requirements (attention_q8 throws std::runtime_error when one is not met; supported() tells in advance):
-//   - fp16 variants: a compute capability 8.0+ device and a kernel image compiled for 8.0+;
+//   - kInt8Dp4a: a Pascal compute capability 6.1 or 6.2 device and a CUDA 12 build with MOSSINFER_SM60;
+//   - fp16 variants: a compute capability 8.0+ device and a kernel image compiled for 8.0+, or the Turing port;
 //   - fp8 variants: a compute capability 8.9+ device and a kernel image compiled for 8.9+ (CMAKE_CUDA_ARCHITECTURES
 //     must include 89 or newer; a build for 80/86 only would run its sm_80 image, whose e4m3 MMAs are __brkpt);
 //   - kInt8Fp8 also needs nvcc >= 12.8 at build time: older compilers have no fp16-accumulating e4m3 MMA, and the
@@ -27,6 +32,7 @@
 //                    overflow fp16
 //   kInt8Fp16F32Acc  max|V| <= 65504: V is converted to fp16
 //   fp8 variants     none beyond finite V (V is scaled per channel)
+//   kInt8Dp4a        no fp16 conversion; intermediate FP32 weighted sums must stay finite
 // Past the limit the output holds Inf/NaN. Not checked unless varlen_debug_checks(), which then also measures max|V|
 // in the statistics pass (one stream sync) and throws std::invalid_argument when it is over the variant's limit.
 //
@@ -37,9 +43,9 @@
 // Only head_dim must be contiguous; row and head strides are free (multiples of 8 elements, 16-byte aligned base),
 // so q/k/v can be strided views into a fused QKV projection output. GQA as flash_fwd (contiguous head groups).
 // A sequence never sees another's keys: every per-sequence statistic (K mean, V channel scale) and every tile is
-// bounded by its own cu_seqlens, and padded tile rows are masked (keys) or zero (V).
+// bounded by its own cu_seqlens, and padded keys contribute zero weight.
 //
-// Workspace (attention_q8_workspace_bytes; 256-byte aligned base), carved in this order:
+// Workspace (attention_q8_workspace_bytes; 256-byte aligned base) on sm_80+, carved in this order:
 //   q_i8    int8 [total_q, num_heads, 128]                 quantized Q
 //   k_i8    int8 [total_k, num_kv_heads, 128]              quantized smoothed K
 //   v       fp16 [total_k, num_kv_heads, 128]              (fp16 variants) V converted from bf16
@@ -72,8 +78,8 @@ namespace mi::attention_q8 {
 // reported in the quality object's numerics (pipeline/quality_report.h).
 inline constexpr std::uint32_t kNumericsVersion = 1;
 
-enum class Variant { kInt8Fp16, kInt8Fp16F32Acc, kInt8Fp8, kInt8Fp8F32Acc };
-const char* variant_name(Variant v);  // "int8_fp16", "int8_fp16_f32acc", "int8_fp8", "int8_fp8_f32acc"
+enum class Variant { kInt8Fp16, kInt8Fp16F32Acc, kInt8Fp8, kInt8Fp8F32Acc, kInt8Dp4a };
+const char* variant_name(Variant v);  // "int8_fp16", "int8_fp16_f32acc", "int8_fp8", "int8_fp8_f32acc", "int8_dp4a"
 
 struct Options {
   Variant variant = Variant::kInt8Fp8;
@@ -87,7 +93,7 @@ struct Options {
   float v_range = 0;
 };
 
-// The ranges `o` resolves to (defaults filled in); fp16 variants return 0 / 0.
+// The ranges `o` resolves to (defaults filled in); non-FP8 variants return 0 / 0.
 float effective_p_range(const Options& o);
 float effective_v_range(const Options& o);
 
@@ -103,13 +109,13 @@ std::size_t attention_q8_workspace_bytes(const Options& o, std::int64_t total_q,
 // !! As flash_fwd: max_seqlen MUST be >= every sequence length, and cu_seqlens must start at 0, be non-decreasing and
 // !! end at q.dim(0) / k.dim(0); NOT checked unless varlen_debug_checks() (core/varlen.h).
 // workspace: device memory of at least attention_q8_workspace_bytes(...), 256-byte aligned.
-// scale must be finite and > 0: the kernels take the row maximum of the unscaled scores and mask a partial key tile
+// scale must be finite and > 0: the sm_80+ kernels take the maximum of the unscaled scores and mask a partial key tile
 // with a raw score of -5e6, so a scale <= 0 is wrong (unlike flash_fwd, which takes any finite scale), and a scale
 // far below 1e-5 would let the masked keys back in.
 // batch and num_heads must be <= 65535 (grid dimensions); with total_q == 0 nothing runs and workspace may be null.
 // Throws std::invalid_argument for unsupported arguments (head_dim != 128, bad dtypes/strides, too many tokens),
 // std::runtime_error when !supported(o.variant).
-// MOSS's per-head RMS norm and RoPE of q and k (kernels::fused::qk_norm_rope_moss), run inside the pre-pass: attention_q8
+// sm_80+ only: MOSS's per-head RMS norm and RoPE of q and k (kernels::fused::qk_norm_rope_moss) in the pre-pass. attention_q8
 // with norm_rope gives the bits of qk_norm_rope_moss on q's and k's columns followed by attention_q8 without it, in one
 // pass over q, k and v instead of four. k is rewritten in place normed and roped, as qk_norm_rope_moss does; q keeps its
 // input values (only its INT8 copy is normed and roped). q_norm, k_norm: contiguous bf16 [128]; table: bf16

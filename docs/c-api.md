@@ -112,6 +112,7 @@ The weights load on the first `mi_generate()`, or earlier with `mi_engine_preloa
 | `certificate_dirs`, `certificate_dirs_count` | NULL, 0 | reserved since 2.0: ignored, neither read nor checked |
 | `dit_direct_io` | `MI_DIRECT_IO_AUTO` | how the DiT's load reads its files when `direct_io` is 0 (below) |
 | `te_host_pin` | `MI_TE_HOST_PIN_AUTO` | whether a host-resident text encoder may hold a pinned copy (`MI_CAP_TE_HOST_PIN`, below) |
+| `mini_encoder_projection` | NULL = none | a MOSS Image Mini Encoder projection (`MI_CAP_MINI_ENCODER`, below) for a student text encoder in `text_encoder_file` |
 
 The three sizes (`vram_budget_bytes`, `vram_reserve_bytes`, `host_ram_budget_bytes`) share one range rule: 0, or a value in [1 MiB, 1 TiB]. Anything else fails `mi_engine_create()` with `MI_ERR_INVALID_ARGUMENT`, naming the field.
 
@@ -137,6 +138,8 @@ Streamed DiT blocks (a DiT that does not fit the device) read buffered every ste
 
 A pinned copy whose allocation fails streams the encoder from its files instead; `MI_TEXT_TE_NOTE` says so.
 
+**Mini Encoder projections.** `mini_encoder_projection` (`MI_CAP_MINI_ENCODER`) names a MOSS Image Mini Encoder linear projection (safetensors) for a student text encoder: `text_encoder_file` holds a matching Qwen3.5 student (0.8B, 2B or 4B), and the projection maps the student's declared hidden-state taps to the 4096-wide conditioning the DiT expects. The projection's identity joins the embedding cache key. Without a projection, `text_encoder_file` must be a MOSS text encoder (Qwen3.5-9B).
+
 The three file fields are UTF-8 paths; NULL or `""` means the bundle's component. A path that does not exist, or names a directory, fails `mi_engine_create()` with `MI_ERR_INVALID_ARGUMENT`, naming the field. ComfyUI and quantized files are supported as component files only: `model_path` stays a bundle directory (`MI_CAP_MODEL_FILES`, not `MI_CAP_COMFYUI_MODELS`).
 
 ### Tier and attention
@@ -147,10 +150,10 @@ The caller chooses the tier; the engine runs it or refuses it. The loaded weight
 |---|---|
 | `AUTO` (0) | reserved since 2.0: refused by `mi_engine_create()` (`MI_ERR_INVALID_ARGUMENT`, the message names the choices) |
 | `REFERENCE` (1) | the DiT's bf16 GEMMs with exact attention. Refused for a quantized DiT or text encoder file and for an 8-bit `attention`. |
-| `HIGH` (2) | the loaded DiT's GEMMs (INT8 or bf16) with 8-bit attention, or exact attention where the build has no 8-bit kernel (sm_75). Refused for a 4-bit DiT, and for a bf16 DiT with exact attention (that is `REFERENCE`). |
-| `TURBO` (3) | a 4-bit DiT file (`dit_file`: INT4 ConvRot, or NVFP4 on an RTX 50) with 8-bit attention (exact where the build has no 8-bit kernel, e.g. sm_75). Refused for any other DiT. |
+| `HIGH` (2) | the loaded DiT's GEMMs (INT8 or bf16) with 8-bit or exact attention. Refused for a 4-bit DiT, and for all-bf16 weights with exact attention (that is `REFERENCE`). |
+| `TURBO` (3) | a 4-bit DiT file (`dit_file`: INT4 ConvRot, or NVFP4 on an RTX 50) with 8-bit or exact attention. Refused for any other DiT. |
 
-`HIGH` and `TURBO` default to `Q8_FP8` where the GPU has FP8 tensor cores (compute capability 8.9 and later), else `Q8_FP16`; `attention` overrides it. Capability refusals stay: an NVFP4 DiT needs FP4 tensor cores (`MI_ERR_MODEL` on other GPUs), an 8-bit `attention` the GPU or build cannot run is refused, and so are `HIGH` and `TURBO` on a GPU or build without any 8-bit kernel unless `attention` is `EXACT` — except that an **unset** `attention` there resolves to `EXACT` (sm_75), and the tier result and the report say so. `mi_result_tier()` and the report say what ran.
+`HIGH` and `TURBO` default to `Q8_FP8` where the GPU has FP8 tensor cores (compute capability 8.9 and later), `Q8_FP16` on other Ampere or newer GPUs, and `EXACT` on pre-Ampere GPUs. `attention` overrides it. An explicitly requested kernel the GPU or build cannot run is refused. An NVFP4 DiT needs FP4 tensor cores (`MI_ERR_MODEL` on other GPUs). `mi_result_tier()` and the report say what ran.
 
 | `mi_attention` | Pipeline name |
 |---|---|
@@ -160,6 +163,7 @@ The caller chooses the tier; the engine runs it or refuses it. The loaded weight
 | `Q8_FP16_F32ACC` (3) | `q8_fp16_f32acc` |
 | `Q8_FP8` (4) | `q8_fp8` |
 | `Q8_FP8_F32ACC` (5) | `q8_fp8_f32acc` |
+| `Q8_DP4A` (6) | `q8_dp4a` — optional Pascal sm_61/62 INT8 Q/K with FP32 softmax and accumulation, CUDA 12 `MOSSINFER_SM60` build only |
 
 What each tier, mode and budget costs and gives: [integration.md, Performance](integration.md#performance).
 
@@ -334,6 +338,22 @@ Edit adapters (`MI_CAP_REFERENCE_IMAGES`; moss-edit-lora files such as `chinoll/
 - Cost: a key / value cache of 12 KiB per reference token per block (504 KiB per token; 378 MiB for a 384x512 reference) on the denoise stack, attention over the extra keys every step, and one prefill (an R-token forward) per pass; the plan prices all three. Without reference images nothing of this runs.
 
 `MI_TEXT_REFERENCES` gives the report's `references` object as JSON ("" when none ran); `MI_MESSAGE_REFERENCE_WARNING` warns about references without a moss-edit-lora adapter and an edit adapter without references. Reference images are `mi_generate()`'s only: a session's `plan_request` with them is `MI_ERR_INVALID_ARGUMENT`.
+
+### SnapRef adapters
+
+A SnapRef Moss TA adapter (`MI_CAP_SNAPREF`; [ArcAnima/SnapRef](https://github.com/ArcAnima/SnapRef), e.g. `snapref_moss_v4_fp8.safetensors`) reads the request's `reference_images` through its own image attention instead of an edit adapter. Set `snapref_adapter` (the file must exist) and give the images as for [reference images](#reference-images) (`reference_images`, `reference_max_edge`, at most 4); `snapref_mode` picks the adapter's bank, `snapref_strength` scales it and `snapref_fidelity` decides which CFG rows read it.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `snapref_adapter` | NULL = none | the adapter file, safetensors |
+| `snapref_mode` | `"auto"` | `"auto"`: the adapter's own bank (`"style"` for a v4 style arm); `"character"`, `"style"` or the embedded `"multi"` bank (at least two references). A bank the file does not carry fails `mi_generate()` with `MI_ERR_MODEL` |
+| `snapref_strength` | 1 | finite and >= 0; 0 turns the adapter off |
+| `snapref_fidelity` | 1 | [0, 1]: the share of the adapter applied to the positive CFG row only (1) versus both rows (0) |
+
+- Each reference is sized within `reference_max_edge` and VAE-encoded independently. PNG alpha is preserved.
+- An active SnapRef cannot be combined with runtime LoRAs (`loras`), a baked edit adapter, a control adapter, vision references, a replacement time embedding or an SLG row (`slg_scale > 0`): `MI_ERR_INVALID_ARGUMENT`. `uncond_skip_layers` stays available and skips the negative row only.
+- The report's `references` object gains `snapref: {adapter, bank, strength, fidelity, cache_hits}`, and `timings.snapref_setup` is the bank setup. In `balanced` and `max_speed` the engine may keep one unrotated K/V bank (up to 256 MiB within the host budget) across calls, so a call with the same adapter and references skips their encoding and prefill even with another prompt.
+- It is the same engine path as `moss-infer generate --snapref ... --reference ...` (`docs/integration.md`, "Mini Encoder and SnapRef Moss"). SnapRef runs on BF16, INT8 and INT4 DiTs.
 
 ### Vision references
 
@@ -539,7 +559,7 @@ The kinds, in the order they are tried: `MI_FILE_KIND_CONTROL_ADAPTER` (a widene
 | `kind`, `loadable` | the role, and whether its loader accepts the file. What depends on the request or the GPU comes later: a control image's kind, a LoRA merge on INT4 weights, NVFP4's compute capability 12.0. |
 | `file_bytes`, `tensor_count` | the file's size and its header's tensors (0 when the header cannot be read) |
 | `precision` | a loadable DiT: `BF16`, `INT8`, `W4A4` or `NVFP4` (as `mi_tier_info.dit_precision` reports it after a run); a text encoder: `BF16`, `INT8` or `W4A8` |
-| `tiers` | a loadable DiT: bit `1u << tier` for each `mi_tier` that `mi_generate()` accepts with it: `planner::resolve_tier()`'s verdict, the same call generate makes, with the bundle's bf16 text encoder and no explicit `attention`. Every GPU the engine supports runs an 8-bit attention kernel, so the bits hold on each of them; an NVFP4 DiT is judged for an RTX 50 with this build's kernels (`TURBO` only; a build without them refuses it). Bit 0 (`AUTO`) is never set. `mi_file_report_tier_reason(report, tier)` gives what the tier runs (e.g. `High tier: INT8 ConvRot GEMMs, 8-bit attention (q8_fp8; q8_fp16 on GPUs without FP8)`, with `(RTX 50 only)` for an NVFP4 file) or why it is refused. |
+| `tiers` | a loadable DiT: bit `1u << tier` for each compatible `mi_tier`, assuming the bundle's bf16 text encoder and available 8-bit attention. An NVFP4 DiT is judged for an RTX 50 with this build's kernels (`TURBO` only). Bit 0 (`AUTO`) is never set. `mi_file_report_tier_reason(report, tier)` explains the decision. Inspection is GPU-independent: use `mi_check()` to validate the actual device and attention setting. For example, `HIGH` with all-bf16 weights on Pascal sm_61/62 requires explicit `Q8_DP4A`; use `REFERENCE` for exact attention. |
 | `lora_rank`, `lora_adapters`, `lora_unknown_keys` | a LoRA or a control adapter's LoRA part, as the LoRA stack reads it: the largest low-rank rank (0 for LoHa / LoKr / full deltas only), the adapters on the DiT and the tensors not applied (as in `mi_lora_report`) |
 | `control_kind_count` | a control adapter's kinds; `mi_file_report_control_kind(report, i)` gives each in channel order: the strings `mi_control_image.kind` takes |
 
@@ -652,6 +672,10 @@ mi_session_close(engine);
 | `MI_CAP_COMPONENTS` | 0x40000 | set | the [component API](#component-api): `mi_session_*`, `mi_encode_text()`, `mi_conditioning_*`, `mi_run_*`, `mi_denoise_step()`, `mi_vae_*`, `mi_schedule()`, `mi_sampler_prediction()`, `mi_initial_noise()`, `mi_image_resize()`, `MI_TEXT_COMPONENT_NOTE` |
 | `MI_CAP_REFERENCE_IMAGES` | 0x80000 | set | [reference images](#reference-images) of edit adapters: `mi_gen_params.reference_images` / `reference_max_edge`, `MI_TEXT_REFERENCES`, `MI_MESSAGE_REFERENCE_WARNING` |
 | `MI_CAP_CHECK` | 0x100000 | set | [`mi_check()`](#check) and the `mi_check_report_*` accessors; the plan JSON's `"estimate"` |
+| `MI_CAP_VISION_REFERENCES` | 0x200000 | set | [vision references](#vision-references) in the text encoder |
+| `MI_CAP_VISION_GUIDANCE` | 0x400000 | set | vision reference weights and step windows |
+| `MI_CAP_SNAPREF` | 0x800000 | set | [SnapRef adapters](#snapref-adapters): `mi_gen_params.snapref_adapter`, `snapref_mode`, `snapref_strength`, `snapref_fidelity` |
+| `MI_CAP_MINI_ENCODER` | 0x1000000 | set | `mi_engine_params.mini_encoder_projection`: a Mini Encoder student's projection to the MOSS conditioning |
 
 `MI_CAP_TIERS` covers `TURBO` as well. `mi_engine_params.dit_direct_io` has no bit of its own: it comes with the 160-byte `mi_engine_params`, which every library with `MI_CAP_PRELOAD` accepts.
 
@@ -693,8 +717,8 @@ A versioned struct only grows at the end, so a program built against an older he
 
 | Struct | Accepted `struct_size` |
 |---|---|
-| `mi_engine_params` | 80 (the 0.1.0 size, up to `_reserved1`), 120 (an earlier 0.2.0 header, up to `_reserved2`), 136 (0.2.0 and 1.0.0, up to `distill_dir`), 160 (2.0.0) |
-| `mi_gen_params` | 168 (the 0.1.0 size, up to `user_data`), 240 (an earlier 0.2.0 header, up to `_reserved2`), 320 (0.2.0 and 1.0.0, up to `distill_dir`), 376 (2.0.0, up to `step_cache_threshold`), 408 (2.1.0, with the reference images and `lora_placement`), 448 (with the vision references), 464 (2.3.0, with `vision_start` and `vision_stop`) |
+| `mi_engine_params` | 80 (the 0.1.0 size, up to `_reserved1`), 120 (an earlier 0.2.0 header, up to `_reserved2`), 136 (0.2.0 and 1.0.0, up to `distill_dir`), 160 (2.0.0), 168 (2.4.0, with `mini_encoder_projection`) |
+| `mi_gen_params` | 168 (the 0.1.0 size, up to `user_data`), 240 (an earlier 0.2.0 header, up to `_reserved2`), 320 (0.2.0 and 1.0.0, up to `distill_dir`), 376 (2.0.0, up to `step_cache_threshold`), 408 (2.1.0, with the reference images and `lora_placement`), 448 (with the vision references), 464 (2.3.0, with `vision_start` and `vision_stop`), 496 (2.4.0, with `snapref_adapter`, `snapref_mode`, `snapref_strength`, `snapref_fidelity`) |
 | `mi_timings` (output) | 104 (the 0.1.0 size, up to `vae_load_s`), 128 (0.2.0 and 1.0.0, up to `image_ops_s`), 144 (2.0.0) |
 | `mi_memory_stats` (output) | 56 (1.0.0, up to `host_private_peak_bytes`), 80 (2.0.0) |
 | `mi_probe_info` (output) | 576 (the first 0.2.0 size, up to `_reserved0`), 1624 (0.2.0 with the cuBLASLt fields) |
@@ -726,9 +750,9 @@ The enums are 4 bytes. ABI 1 is defined by this table: a change to an existing e
 |---|---|---|
 | `mi_device_info` | 592 | `struct_size` 0, `index` 8, `name[256]` 12, `pci_bus_id[32]` 268, `compute_major` 300, `compute_minor` 304, `_reserved0` 308, `total_memory_bytes` 312, `free_memory_bytes` 320, `supported` 328, `unsupported_reason[256]` 332, `_reserved1` 588 |
 | `mi_probe_info` | 1624 | `struct_size` 0, `driver_cuda_version` 8, `runtime_cuda_version` 12, `driver_compatible` 16, `device_count` 20, `supported_device_count` 24, `build_flavour[16]` 28, `recommended_flavour[16]` 44, `message[512]` 60, `_reserved0` 572; then `cublaslt_source[16]` 576, `cublaslt_version` 592, `_reserved1` 596, `cublaslt_path[512]` 600, `cublaslt_error[512]` 1112 |
-| `mi_engine_params` | 160 | `struct_size` 0, `model_path` 8, `model_format` 16, `mode` 20, `device_index` 24, `_reserved0` 28, `vram_budget_bytes` 32, `vram_reserve_bytes` 40, `host_ram_budget_bytes` 48, `cache_dir` 56, `embedding_cache` 64, `direct_io` 68, `block_path` 72, `_reserved1` 76; then `dit_file` 80, `text_encoder_file` 88, `vae_file` 96, `tier` 104, `attention` 108, `lora_strict` 112, `_reserved2` 116; then `time_embedding_file` 120, `distill_dir` 128; then `certificate_dirs` 136, `certificate_dirs_count` 144, `dit_direct_io` 152, `te_host_pin` 156 (no padding needed) |
+| `mi_engine_params` | 168 | `struct_size` 0, `model_path` 8, `model_format` 16, `mode` 20, `device_index` 24, `_reserved0` 28, `vram_budget_bytes` 32, `vram_reserve_bytes` 40, `host_ram_budget_bytes` 48, `cache_dir` 56, `embedding_cache` 64, `direct_io` 68, `block_path` 72, `_reserved1` 76; then `dit_file` 80, `text_encoder_file` 88, `vae_file` 96, `tier` 104, `attention` 108, `lora_strict` 112, `_reserved2` 116; then `time_embedding_file` 120, `distill_dir` 128; then `certificate_dirs` 136, `certificate_dirs_count` 144, `dit_direct_io` 152, `te_host_pin` 156 (the 2.3.0 layout ends here, 160 bytes); then `mini_encoder_projection` 160 (168 bytes) |
 | `mi_progress` | 56 | `struct_size` 0, `phase` 8, `step` 12, `total_steps` 16, `_reserved0` 20, `step_seconds` 24, `elapsed_seconds` 32; then `fraction` 40, `eta_seconds` 48 |
-| `mi_gen_params` | 320 | `struct_size` 0, `prompt` 8, `negative_prompt` 16, `width` 24, `height` 28, `steps` 32, `_reserved0` 36, `cfg` 40, `shift` 48, `seed` 56, `uncond_skip_layers` 64, `uncond_skip_layers_count` 72, `slg_layers` 80, `slg_layers_count` 88, `slg_scale` 96, `slg_start` 104, `slg_stop` 112, `max_sequence_length` 120, `sampler` 124, `progress_callback` 128, `plan_callback` 136, `preview_callback` 144, `preview_interval` 152, `_reserved1` 156, `user_data` 160; then `scheduler` 168, `noise_layout` 172, `noise_source` 176, `save_metadata` 180, `flow_multiplier` 184, `eta` 192, `s_noise` 200, `dataspace_path` 208, `loras` 216, `loras_count` 224, `include_prompts` 232, `_reserved2` 236; then `init_image` 240, `init_image_path` 248, `mask` 256, `mask_path` 264, `mask_encoding` 272, `resize` 276, `denoise_strength` 280, `hires_width` 288, `hires_height` 292, `hires_strength` 296, `hires_steps` 304, `_reserved3` 308, `distill_dir` 312; then `control_adapter` 320, `control_lora_strength` 328, `control_images` 336, `control_images_count` 344, `cfg_truncation` 352, `step_cache` 360, `_reserved4` 364, `step_cache_threshold` 368; then `reference_images` 376, `reference_images_count` 384, `reference_max_edge` 392, `_reserved5` 396, `lora_placement` 400, `_reserved6` 404 (408 bytes); then `vision_images` 408, `vision_images_count` 416, `vision_max_pixels` 424, `vision_weight` 432, `vision_in_negative` 440, `_reserved7` 444 (448 bytes); then `vision_start` 448, `vision_stop` 456 (464 bytes) |
+| `mi_gen_params` | 496 | `struct_size` 0, `prompt` 8, `negative_prompt` 16, `width` 24, `height` 28, `steps` 32, `_reserved0` 36, `cfg` 40, `shift` 48, `seed` 56, `uncond_skip_layers` 64, `uncond_skip_layers_count` 72, `slg_layers` 80, `slg_layers_count` 88, `slg_scale` 96, `slg_start` 104, `slg_stop` 112, `max_sequence_length` 120, `sampler` 124, `progress_callback` 128, `plan_callback` 136, `preview_callback` 144, `preview_interval` 152, `_reserved1` 156, `user_data` 160; then `scheduler` 168, `noise_layout` 172, `noise_source` 176, `save_metadata` 180, `flow_multiplier` 184, `eta` 192, `s_noise` 200, `dataspace_path` 208, `loras` 216, `loras_count` 224, `include_prompts` 232, `_reserved2` 236; then `init_image` 240, `init_image_path` 248, `mask` 256, `mask_path` 264, `mask_encoding` 272, `resize` 276, `denoise_strength` 280, `hires_width` 288, `hires_height` 292, `hires_strength` 296, `hires_steps` 304, `_reserved3` 308, `distill_dir` 312; then `control_adapter` 320, `control_lora_strength` 328, `control_images` 336, `control_images_count` 344, `cfg_truncation` 352, `step_cache` 360, `_reserved4` 364, `step_cache_threshold` 368; then `reference_images` 376, `reference_images_count` 384, `reference_max_edge` 392, `_reserved5` 396, `lora_placement` 400, `_reserved6` 404 (408 bytes); then `vision_images` 408, `vision_images_count` 416, `vision_max_pixels` 424, `vision_weight` 432, `vision_in_negative` 440, `_reserved7` 444 (448 bytes); then `vision_start` 448, `vision_stop` 456 (the 2.3.0 layout ends here, 464 bytes); then `snapref_adapter` 464, `snapref_mode` 472, `snapref_strength` 480, `snapref_fidelity` 488 (496 bytes) |
 | `mi_lora` | 16 | `path` 0, `strength` 8 (array element, no `struct_size`: frozen as it is) |
 | `mi_image` | 24 | `pixels` 0, `width` 8, `height` 12, `channels` 16, `_reserved0` 20 (no `struct_size`: frozen as it is) |
 | `mi_control_image` | 48 | `kind` 0, `image` 8, `image_path` 16, `strength` 24, `start` 32, `end` 40 (array element, no `struct_size`: frozen as it is) |
@@ -773,6 +797,7 @@ History, all with `MI_ABI_VERSION` 1:
 - 2.1.0, the check (additive): `mi_check()`, the opaque `mi_check_report` with `mi_check_report_info()`, `_text()` and `_free()`, `mi_check_info` (136 bytes), the enums `mi_check_stage` and `mi_check_text_kind`, and `MI_CAP_CHECK` (0x100000) were added; the plan callback's JSON gained `"estimate"` as its last member.
 - 2.1.0, reference images and LoRA placement (additive): `mi_gen_params` grew to 408 bytes (`reference_images`, `reference_images_count`, `reference_max_edge`, `_reserved5`, `lora_placement`, `_reserved6`), as trailing fields; the 376-byte layout stays accepted (no reference images, the default placement). `mi_reference_image` (24 bytes), `mi_lora_placement`, `MI_CAP_REFERENCE_IMAGES` (0x80000), `MI_TEXT_REFERENCES` (19) and `MI_MESSAGE_REFERENCE_WARNING` (5) were added.
 - 2.3.0, vision references (additive): `mi_gen_params` grew to 448 bytes (`vision_images`, `vision_images_count`, `vision_max_pixels`, `vision_weight`, `vision_in_negative`, `_reserved7`) with `MI_CAP_VISION_REFERENCES` (0x200000), then to 464 (`vision_start`, `vision_stop`) with `MI_CAP_VISION_GUIDANCE` (0x400000), as trailing fields; the earlier layouts stay accepted. `vision_weight` now guides the sampling at every size; in the first prereleases it faded the images toward gray ([Vision references](#vision-references)).
+- 2.4.0, SnapRef and Mini Encoder (additive): `mi_gen_params` grew to 496 bytes (`snapref_adapter`, `snapref_mode`, `snapref_strength`, `snapref_fidelity`) with `MI_CAP_SNAPREF` (0x800000), and `mi_engine_params` to 168 (`mini_encoder_projection`) with `MI_CAP_MINI_ENCODER` (0x1000000), as trailing fields; the earlier layouts stay accepted ([SnapRef adapters](#snapref-adapters), [Mini Encoder projections](#engine)).
 
 ## Symbol visibility
 

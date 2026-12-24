@@ -100,7 +100,8 @@ struct Gemm::Impl {
     if (it != plans.end()) return *it->second;
     auto plan = std::make_unique<Plan>();
     MI_LT_CHECK(cublasLtMatmulDescCreate(&plan->desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
-    const cublasOperation_t trans_a = CUBLAS_OP_T, trans_b = CUBLAS_OP_N;
+    const bool f32 = key.ab_type == 2;
+    const cublasOperation_t trans_a = f32 ? CUBLAS_OP_N : CUBLAS_OP_T, trans_b = CUBLAS_OP_N;
     MI_LT_CHECK(cublasLtMatmulDescSetAttribute(plan->desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a)));
     MI_LT_CHECK(cublasLtMatmulDescSetAttribute(plan->desc, CUBLASLT_MATMUL_DESC_TRANSB, &trans_b, sizeof(trans_b)));
     if (key.bias_type >= 0 && key.ab_type == 0) {
@@ -114,8 +115,8 @@ struct Gemm::Impl {
                                                  sizeof(bias_ptr)));
     }
     const auto u64 = [](std::int64_t v) { return static_cast<std::uint64_t>(v); };
-    const cudaDataType_t ab_type = key.ab_type ? CUDA_R_16F : CUDA_R_16BF;
-    MI_LT_CHECK(cublasLtMatrixLayoutCreate(&plan->a, ab_type, u64(key.k), u64(key.n), key.ldw));
+    const cudaDataType_t ab_type = f32 ? CUDA_R_32F : key.ab_type ? CUDA_R_16F : CUDA_R_16BF;
+    MI_LT_CHECK(cublasLtMatrixLayoutCreate(&plan->a, ab_type, u64(f32 ? key.n : key.k), u64(f32 ? key.k : key.n), key.ldw));
     MI_LT_CHECK(cublasLtMatrixLayoutCreate(&plan->b, ab_type, u64(key.k), u64(key.m), key.ldx));
     MI_LT_CHECK(cublasLtMatrixLayoutCreate(&plan->d, cuda_type(static_cast<DType>(key.out_type)), u64(key.n),
                                            u64(key.m), key.ldo));
@@ -213,14 +214,8 @@ struct Gemm::Impl {
 
 Gemm::Gemm() : impl_(std::make_unique<Impl>()) {
   MI_LT_CHECK(cublasLtCreate(&impl_->handle));
-#if MOSSINFER_HAVE_SM75 || MOSSINFER_HAVE_SM70
-  // Turing: no bf16 tensor cores, so bf16 linears run as fp16 with fp32 accumulation (see Impl::linear_f16).
-  int device = 0, major = 0;
-  if (cudaGetDevice(&device) == cudaSuccess &&
-      cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess && major < 8) {
-    impl_->fp16 = true;
-  }
-  cudaGetLastError();  // the two queries above leave no error the caller should see
+#if MOSSINFER_HAVE_SM75 || MOSSINFER_HAVE_SM70 || MOSSINFER_HAVE_SM60
+  impl_->fp16 = kernels::sm75::fp16_weights();
 #endif
 }
 
@@ -324,6 +319,27 @@ void Gemm::linear(const Tensor& out, const Tensor& x, const Tensor& w, const Ten
   if (bias_ptr != nullptr) {
     MI_LT_CHECK(cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias_ptr, sizeof(bias_ptr)));
   }
+  const float alpha = 1.0f, beta = 0.0f;
+  MI_LT_CHECK(cublasLtMatmul(impl_->handle, plan.desc, &alpha, w.data, plan.a, x.data, plan.b, &beta, out.data, plan.d,
+                             out.data, plan.d, &plan.algo, workspace, plan.workspace, stream));
+}
+
+void Gemm::matmul_f32(const Tensor& out, const Tensor& x, const Tensor& w, void* workspace,
+                      std::size_t workspace_bytes, cudaStream_t stream) {
+  for (const Tensor* t : {&out, &x, &w}) {
+    if (t->rank != 2 || t->dtype != DType::kF32 || t->device != Device::kCUDA || !t->is_contiguous()) {
+      detail::fail("matmul_f32", "expected contiguous CUDA FP32 matrices");
+    }
+  }
+  const auto m = x.dim(0), k = x.dim(1), n = w.dim(1);
+  if (k != w.dim(0) || m != out.dim(0) || n != out.dim(1) ||
+      (workspace_bytes > 0 && (workspace == nullptr || alignment(workspace) < 256))) {
+    detail::fail("matmul_f32", "incompatible shapes or unaligned workspace");
+  }
+  const Key key{m, n, k, k, n, n, static_cast<int>(DType::kF32), -1, 2, workspace_bytes,
+                alignment(x.data), alignment(w.data), alignment(out.data), 0u};
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  const Plan& plan = impl_->plan_for(key, nullptr);
   const float alpha = 1.0f, beta = 0.0f;
   MI_LT_CHECK(cublasLtMatmul(impl_->handle, plan.desc, &alpha, w.data, plan.a, x.data, plan.b, &beta, out.data, plan.d,
                              out.data, plan.d, &plan.algo, workspace, plan.workspace, stream));

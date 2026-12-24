@@ -60,6 +60,8 @@ constexpr double kNvfp4SpeedVsInt8 = 1.68;
 constexpr double kQ8Fp8AttentionSpeedup = 1.9;
 constexpr double kQ8Fp16AttentionSpeedup = 1.5;
 constexpr double kQ8F32AccAttentionSpeedup = 1.3;
+// Pascal sm_61: ~2x at 5447 + 4810 tokens including the Q/K pre-pass (P104-100 and GTX 1050 Ti).
+constexpr double kQ8Dp4aAttentionSpeedup = 2.0;
 
 std::string gib(std::size_t bytes) {
   char buf[32];
@@ -272,6 +274,7 @@ class Planner {
                             : static_cast<double>(s_.dit_bytes) * l;
     const double attention = 4.0 * l * keys * dim * s_.dit_blocks;
     const double attention_speedup = in_.attention == AttentionMode::kExact    ? 1.0
+                                     : in_.attention == AttentionMode::kQ8Dp4a ? kQ8Dp4aAttentionSpeedup
                                      : in_.attention == AttentionMode::kQ8Fp8  ? kQ8Fp8AttentionSpeedup
                                      : in_.attention == AttentionMode::kQ8Fp16 ? kQ8Fp16AttentionSpeedup
                                                                                : kQ8F32AccAttentionSpeedup;
@@ -869,6 +872,7 @@ const char* attention_name(AttentionMode a) {
     case AttentionMode::kQ8Fp16F32Acc: return "q8_fp16_f32acc";
     case AttentionMode::kQ8Fp8: return "q8_fp8";
     case AttentionMode::kQ8Fp8F32Acc: return "q8_fp8_f32acc";
+    case AttentionMode::kQ8Dp4a: return "q8_dp4a";
   }
   return "?";
 }
@@ -894,11 +898,11 @@ Tier parse_tier(std::string_view name) {
 AttentionMode parse_attention(std::string_view name) {
   if (name == "q8") return AttentionMode::kQ8Fp8;
   for (const AttentionMode a : {AttentionMode::kExact, AttentionMode::kQ8Fp16, AttentionMode::kQ8Fp16F32Acc,
-                                AttentionMode::kQ8Fp8, AttentionMode::kQ8Fp8F32Acc}) {
+                                AttentionMode::kQ8Fp8, AttentionMode::kQ8Fp8F32Acc, AttentionMode::kQ8Dp4a}) {
     if (name == attention_name(a)) return a;
   }
-  throw std::invalid_argument("attention must be exact, q8 (= q8_fp8), q8_fp16, q8_fp16_f32acc, q8_fp8 or "
-                              "q8_fp8_f32acc, got \"" + std::string(name) + "\"");
+  throw std::invalid_argument("attention must be exact, q8 (= q8_fp8), q8_fp16, q8_fp16_f32acc, q8_fp8, "
+                              "q8_fp8_f32acc or q8_dp4a, got \"" + std::string(name) + "\"");
 }
 
 TierDecision resolve_tier(Tier requested, std::optional<AttentionMode> attention, Precision precision,
@@ -947,7 +951,7 @@ TierDecision resolve_tier(Tier requested, std::optional<AttentionMode> attention
     return d;
   }
   // High and Turbo: the tier's default attention (kTierAttention) unless the caller gave one; never a silent fallback
-  // (exact_when_no_q8 makes the absence explicit in the reason instead: sm_7x has no default 8-bit attention kernel).
+  // (exact_when_no_q8 makes the absence of a default 8-bit kernel explicit in the reason).
   const char* const tier = requested == Tier::kTurbo ? "turbo" : "high";
   if (attention) {
     d.attention = *attention;

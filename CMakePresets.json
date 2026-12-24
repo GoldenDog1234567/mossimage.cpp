@@ -88,6 +88,12 @@
       "cacheVariables": { "MOSSINFER_SM70": "ON" }
     },
     {
+      "name": "linux-cuda12-sm60",
+      "displayName": "Linux release, CUDA 12.8+ with Pascal (sm_60/61/62)",
+      "inherits": "linux-cuda12",
+      "cacheVariables": { "MOSSINFER_SM60": "ON" }
+    },
+    {
       "name": "windows-msvc-cuda13",
       "displayName": "Windows release, MSVC + CUDA 13.x (driver >= 580)",
       "inherits": [ "release-base", "windows" ],
@@ -113,6 +119,7 @@
     { "name": "linux-cuda13", "configurePreset": "linux-cuda13" },
     { "name": "linux-cuda12", "configurePreset": "linux-cuda12" },
     { "name": "linux-cuda12-sm70", "configurePreset": "linux-cuda12-sm70" },
+    { "name": "linux-cuda12-sm60", "configurePreset": "linux-cuda12-sm60" },
     { "name": "windows-msvc-cuda13", "configurePreset": "windows-msvc-cuda13" },
     { "name": "windows-msvc-cuda13-sm75", "configurePreset": "windows-msvc-cuda13-sm75" },
     { "name": "windows-msvc-cuda12", "configurePreset": "windows-msvc-cuda12" }
@@ -139,6 +146,11 @@
       "inherits": "linux-cuda12",
       "configurePreset": "linux-cuda12-sm70"
     },
+    {
+      "name": "linux-cuda12-sm60",
+      "inherits": "linux-cuda12",
+      "configurePreset": "linux-cuda12-sm60"
+    },
     { "name": "windows-msvc-cuda13", "inherits": "test-base", "configurePreset": "windows-msvc-cuda13" },
     {
       "name": "windows-msvc-cuda13-sm75",
@@ -157,6 +169,7 @@
     { "name": "linux-cuda13", "configurePreset": "linux-cuda13" },
     { "name": "linux-cuda12", "configurePreset": "linux-cuda12" },
     { "name": "linux-cuda12-sm70", "configurePreset": "linux-cuda12-sm70" },
+    { "name": "linux-cuda12-sm60", "configurePreset": "linux-cuda12-sm60" },
     { "name": "windows-msvc-cuda13", "configurePreset": "windows-msvc-cuda13" },
     { "name": "windows-msvc-cuda13-sm75", "configurePreset": "windows-msvc-cuda13-sm75" },
     { "name": "windows-msvc-cuda12", "configurePreset": "windows-msvc-cuda12" }

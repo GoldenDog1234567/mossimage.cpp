@@ -38,45 +38,15 @@ namespace {
 using Clock = std::chrono::steady_clock;
 using weights::Component;
 
-constexpr std::int64_t kQgDim = 2 * kNumHeads * kAttnHeadDim;  // q_proj output: per head [q(256) | gate(256)]
-constexpr std::int64_t kKvDim = kNumKvHeads * kAttnHeadDim;
 constexpr float kAttnScale = 0.0625f;                           // head_dim ** -0.5
 
 double seconds_since(Clock::time_point t0) { return std::chrono::duration<double>(Clock::now() - t0).count(); }
 
 [[noreturn]] void fail(const std::string& msg) { throw std::runtime_error("qwen35_text: " + msg); }
 
-struct WeightSpec {
-  const char* name;  // relative to the layer prefix
-  std::vector<std::int64_t> shape;
-};
-
-const std::vector<WeightSpec> kCommonSpecs = {
-    {"input_layernorm.weight", {kHidden}},
-    {"post_attention_layernorm.weight", {kHidden}},
-    {"mlp.gate_proj.weight", {kIntermediate, kHidden}},
-    {"mlp.up_proj.weight", {kIntermediate, kHidden}},
-    {"mlp.down_proj.weight", {kHidden, kIntermediate}},
-};
-const std::vector<WeightSpec> kLinearAttnSpecs = {
-    {"linear_attn.A_log", {gdn::kNumVHeads}},
-    {"linear_attn.dt_bias", {gdn::kNumVHeads}},
-    {"linear_attn.conv1d.weight", {gdn::kConvDim, 1, gdn::kConvKernel}},
-    {"linear_attn.in_proj_qkv.weight", {gdn::kConvDim, kHidden}},
-    {"linear_attn.in_proj_z.weight", {gdn::kValueDim, kHidden}},
-    {"linear_attn.in_proj_b.weight", {gdn::kNumVHeads, kHidden}},
-    {"linear_attn.in_proj_a.weight", {gdn::kNumVHeads, kHidden}},
-    {"linear_attn.norm.weight", {gdn::kHeadDim}},
-    {"linear_attn.out_proj.weight", {kHidden, gdn::kValueDim}},
-};
-const std::vector<WeightSpec> kFullAttnSpecs = {
-    {"self_attn.q_proj.weight", {kQgDim, kHidden}},
-    {"self_attn.k_proj.weight", {kKvDim, kHidden}},
-    {"self_attn.v_proj.weight", {kKvDim, kHidden}},
-    {"self_attn.o_proj.weight", {kHidden, kNumHeads * kAttnHeadDim}},
-    {"self_attn.q_norm.weight", {kAttnHeadDim}},
-    {"self_attn.k_norm.weight", {kAttnHeadDim}},
-};
+const weights::QwenTextShape& model_shape(const QuantTextModel* model) {
+  return model != nullptr ? model->shape() : weights::qwen35_text_shape();
+}
 
 const weights::IndexedTensor& find_tensor(const weights::WeightGroup& g, const std::string& name) {
   for (const auto& t : g.tensors) {
@@ -150,22 +120,23 @@ Layer validate_layer(const weights::ModelIndex& index, int i, const QuantTextMod
     }
   }
   if (l.prefix.empty()) fail("layers." + std::to_string(i) + " has no input_layernorm.weight");
-  const auto& mixer = l.full_attention ? kFullAttnSpecs : kLinearAttnSpecs;
   std::size_t expected = 0, converted = 0;
-  for (const auto* specs : {&kCommonSpecs, &mixer}) {
-    for (const auto& s : *specs) {
-      const std::string name = l.prefix + s.name;
-      const std::string module = name.size() > 7 ? name.substr(0, name.size() - 7) : std::string();
-      const LinearInfo* info = qm != nullptr && name.ends_with(".weight") ? qm->find_linear(module) : nullptr;
-      if (info != nullptr) {
-        expected += check_quant_linear(*l.group, module, *info, s.shape);
-      } else if (qm != nullptr && qm->bf16_tensors().count(name) != 0) {
-        if (qm->bf16_shape(name) != s.shape) fail("tensor " + name + " has an unexpected shape");
-        ++converted;
-      } else {
-        check_tensor(find_tensor(*l.group, name), s.shape);
-        ++expected;
-      }
+  const std::string prefix = "language_model.layers." + std::to_string(i) + ".";
+  const auto& specs = weights::qwen35_text_tensors(model_shape(qm).hidden);
+  for (auto it = std::lower_bound(specs.begin(), specs.end(), prefix,
+                                 [](const weights::TeTensor& t, const std::string& p) { return t.name < p; });
+       it != specs.end() && it->name.starts_with(prefix); ++it) {
+    const std::string name = l.prefix + it->name.substr(prefix.size());
+    const std::string module = name.substr(0, name.size() - 7);
+    const LinearInfo* info = qm != nullptr && it->linear ? qm->find_linear(module) : nullptr;
+    if (info != nullptr) {
+      expected += check_quant_linear(*l.group, module, *info, it->shape);
+    } else if (qm != nullptr && qm->bf16_tensors().count(name) != 0) {
+      if (qm->bf16_shape(name) != it->shape) fail("tensor " + name + " has an unexpected shape");
+      ++converted;
+    } else {
+      check_tensor(find_tensor(*l.group, name), it->shape);
+      ++expected;
     }
   }
   if (qm != nullptr) {
@@ -319,7 +290,7 @@ bool quantized(const QuantTextModel* qm) { return qm != nullptr && qm->precision
 std::size_t quant_scratch_bytes(const QuantTextModel* qm, std::int64_t t) {
   using runtime::align_up;
   std::size_t total = aux_bytes(qm);
-  if (quantized(qm)) total += align_up(static_cast<std::size_t>(t * kIntermediate)) + align_up(static_cast<std::size_t>(t) * sizeof(float));
+  if (quantized(qm)) total += align_up(static_cast<std::size_t>(t * qm->shape().intermediate)) + align_up(static_cast<std::size_t>(t) * sizeof(float));
   if (qm != nullptr && qm->max_grouped_elems() > 0) {
     total += align_up(static_cast<std::size_t>(qm->max_grouped_elems())) + align_up(sizeof(unsigned));
   }
@@ -333,7 +304,7 @@ std::size_t workspace_bytes_impl(const weights::ModelIndex& index, const QuantTe
 
 struct TextEncoder::Impl {
   Impl(const weights::ModelIndex& idx, runtime::DeviceArena& a, cudaStream_t s, EncoderOptions o, const QuantTextModel* q)
-      : index(idx), arena(a), stream(s), opts(o), readers(idx, o.direct_io), qm(q) {}
+      : index(idx), arena(a), stream(s), opts(o), readers(idx, o.direct_io), qm(q), shape(model_shape(q)) {}
   ~Impl();
 
   // Streaming: one per reader thread.
@@ -369,6 +340,8 @@ struct TextEncoder::Impl {
   void* gemm_ws = nullptr;  // valid during encode()
   // Quantized models (null for the bf16 bundle).
   const QuantTextModel* qm = nullptr;
+  const weights::QwenTextShape& shape;
+  MiniProjection::Work projection_work;  // valid only during encode()
   std::vector<weights::TensorMap> aux;  // per layer: the bf16-rounded F32 parameters, valid during encode()
   // Valid during encode() of a quantized model: the per-token INT8 activations of the current site (xq_src is the bf16
   // tensor they were made from, xq_k its width), the W4A8 decode buffer and the invalid-group-scale flag.
@@ -452,7 +425,7 @@ struct TextEncoder::Impl {
   }
 
   void gather_embeddings(const std::vector<std::vector<std::int32_t>>& seqs, const Tensor& x) {
-    constexpr std::size_t kRowBytes = kHidden * sizeof(std::uint16_t);
+    const std::size_t row_bytes = static_cast<std::size_t>(shape.hidden) * sizeof(std::uint16_t);
     std::vector<std::byte> host(static_cast<std::size_t>(x.nbytes()));
     if (qm != nullptr) {
       // Quantized table: each distinct id decoded once (reads of a few KB each, spread over threads).
@@ -461,7 +434,7 @@ struct TextEncoder::Impl {
       std::vector<std::int64_t> uniq = ids;
       std::sort(uniq.begin(), uniq.end());
       uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
-      std::vector<std::uint16_t> rows(uniq.size() * kHidden);
+      std::vector<std::uint16_t> rows(uniq.size() * static_cast<std::size_t>(shape.hidden));
       constexpr std::int64_t kRowsPerTask = 64;
       const auto tasks = static_cast<std::int64_t>((uniq.size() + kRowsPerTask - 1) / kRowsPerTask);
       quant::parallel_for(tasks, std::min(opts.reader_threads * 2, 16), [&](std::int64_t tb, std::int64_t te) {
@@ -469,24 +442,29 @@ struct TextEncoder::Impl {
           const auto r0 = static_cast<std::size_t>(t * kRowsPerTask);
           const std::size_t nr = std::min<std::size_t>(kRowsPerTask, uniq.size() - r0);
           quant::gather_embedding_rows_bf16(qm->model(), qm->embed_tokens(), std::span(uniq.data() + r0, nr),
-                                            rows.data() + r0 * kHidden);
+                                            rows.data() + r0 * shape.hidden);
         }
       });
       for (std::size_t i = 0; i < ids.size(); ++i) {
         const auto u = static_cast<std::size_t>(std::lower_bound(uniq.begin(), uniq.end(), ids[i]) - uniq.begin());
-        std::memcpy(host.data() + i * kRowBytes, rows.data() + u * kHidden, kRowBytes);
+        std::memcpy(host.data() + i * row_bytes, rows.data() + u * shape.hidden, row_bytes);
       }
     } else {
       embed_map->check_unchanged(embed_end);  // never a fault in a truncated file's map, nor rows of a rewritten one
       std::size_t row = 0;
       for (const auto& s : seqs) {
         for (std::int32_t id : s) {
-          std::memcpy(host.data() + row++ * kRowBytes, embed_rows + static_cast<std::size_t>(id) * kRowBytes, kRowBytes);
+          std::memcpy(host.data() + row++ * row_bytes, embed_rows + static_cast<std::size_t>(id) * row_bytes, row_bytes);
         }
       }
     }
     MI_CUDA_CHECK(cudaMemcpyAsync(x.data, host.data(), host.size(), cudaMemcpyHostToDevice, stream));
     MI_CUDA_CHECK(cudaStreamSynchronize(stream));
+    capture(0, x);
+  }
+
+  void capture(int state, const Tensor& x) {
+    if (qm != nullptr && qm->projection() != nullptr) qm->projection()->capture(projection_work, state, x, stream);
   }
 
   // Image tokens over their placeholders' embeddings (vision references), in stream order after the gather.
@@ -505,23 +483,25 @@ struct TextEncoder::Impl {
 
   // Qwen3_5Attention (Q:772-805): writes o_proj's output to y.
   void attention(const Layer& l, const weights::TensorMap& w, const Batch& b, const Tensor& h, const Tensor& y) {
+    const int heads = shape.heads, kv_heads = shape.kv_heads;
+    const int qg_dim = 2 * heads * kAttnHeadDim, kv_dim = kv_heads * kAttnHeadDim;
     const std::string& p = l.prefix;
     const std::int64_t t = b.tokens;
     runtime::StackScope scope(arena);
-    Tensor qg = arena.alloc_tensor(DType::kBF16, {t, kQgDim});
-    Tensor k = arena.alloc_tensor(DType::kBF16, {t, kKvDim});
-    Tensor v = arena.alloc_tensor(DType::kBF16, {t, kKvDim});
+    Tensor qg = arena.alloc_tensor(DType::kBF16, {t, qg_dim});
+    Tensor k = arena.alloc_tensor(DType::kBF16, {t, kv_dim});
+    Tensor v = arena.alloc_tensor(DType::kBF16, {t, kv_dim});
     quantize_input(b, h);
     lin(b, qg, h, w, p + "self_attn.q_proj");
     lin(b, k, h, w, p + "self_attn.k_proj");
     lin(b, v, h, w, p + "self_attn.v_proj");
     // q_proj output viewed per head as [q | gate].
-    Tensor q_raw = strided(qg.data, DType::kBF16, {t, kNumHeads, kAttnHeadDim}, {kQgDim, 2 * kAttnHeadDim, 1});
-    Tensor gate = strided(qg.ptr<std::uint16_t>() + kAttnHeadDim, DType::kBF16, {t, kNumHeads, kAttnHeadDim},
-                          {kQgDim, 2 * kAttnHeadDim, 1});
-    Tensor q = arena.alloc_tensor(DType::kBF16, {t, kNumHeads, kAttnHeadDim});
-    Tensor k3 = k.reshaped({t, kNumKvHeads, kAttnHeadDim});
-    Tensor v3 = v.reshaped({t, kNumKvHeads, kAttnHeadDim});
+    Tensor q_raw = strided(qg.data, DType::kBF16, {t, heads, kAttnHeadDim}, {qg_dim, 2 * kAttnHeadDim, 1});
+    Tensor gate = strided(qg.ptr<std::uint16_t>() + kAttnHeadDim, DType::kBF16, {t, heads, kAttnHeadDim},
+                          {qg_dim, 2 * kAttnHeadDim, 1});
+    Tensor q = arena.alloc_tensor(DType::kBF16, {t, heads, kAttnHeadDim});
+    Tensor k3 = k.reshaped({t, kv_heads, kAttnHeadDim});
+    Tensor v3 = v.reshaped({t, kv_heads, kAttnHeadDim});
     const Tensor& q_norm = w.at(p + "self_attn.q_norm.weight");
     const Tensor& k_norm = w.at(p + "self_attn.k_norm.weight");
     std::size_t si = 0;
@@ -533,13 +513,13 @@ struct TextEncoder::Impl {
       kernels::qwen_rope_apply(q.slice0(s, e), table, q.slice0(s, e), stream);
       kernels::qwen_rope_apply(k3.slice0(s, e), table, k3.slice0(s, e), stream);
     });
-    Tensor attn = arena.alloc_tensor(DType::kBF16, {t, kNumHeads, kAttnHeadDim});
-    const std::size_t ws_bytes = attention::flash_fwd_workspace_bytes(t, kNumHeads);
+    Tensor attn = arena.alloc_tensor(DType::kBF16, {t, heads, kAttnHeadDim});
+    const std::size_t ws_bytes = attention::flash_fwd_workspace_bytes(t, heads);
     void* ws = arena.alloc_stack(ws_bytes);
     attention::flash_fwd(q, k3, v3, attn, b.cu_dev, b.cu_dev, b.max_len, /*causal=*/true, kAttnScale, ws, ws_bytes,
                          stream);
     kernels::sigmoid_mul(attn, gate, attn, stream);
-    const Tensor attn2 = attn.reshaped({t, kNumHeads * kAttnHeadDim});
+    const Tensor attn2 = attn.reshaped({t, heads * kAttnHeadDim});
     quantize_input(b, attn2);
     lin(b, y, attn2, w, p + "self_attn.o_proj");
   }
@@ -549,32 +529,33 @@ struct TextEncoder::Impl {
     const std::string& p = l.prefix;
     const std::int64_t t = b.tokens;
     runtime::StackScope scope(arena);
-    Tensor qkv = arena.alloc_tensor(DType::kBF16, {t, gdn::kConvDim});
-    Tensor z = arena.alloc_tensor(DType::kBF16, {t, gdn::kValueDim});
-    Tensor bb = arena.alloc_tensor(DType::kBF16, {t, gdn::kNumVHeads});
-    Tensor aa = arena.alloc_tensor(DType::kBF16, {t, gdn::kNumVHeads});
+    const int heads = shape.value_heads, value_dim = heads * gdn::kHeadDim, conv_dim = 2 * gdn::kKeyDim + value_dim;
+    Tensor qkv = arena.alloc_tensor(DType::kBF16, {t, conv_dim});
+    Tensor z = arena.alloc_tensor(DType::kBF16, {t, value_dim});
+    Tensor bb = arena.alloc_tensor(DType::kBF16, {t, heads});
+    Tensor aa = arena.alloc_tensor(DType::kBF16, {t, heads});
     quantize_input(b, h);
     lin(b, qkv, h, w, p + "linear_attn.in_proj_qkv");
     lin(b, z, h, w, p + "linear_attn.in_proj_z");
     lin(b, bb, h, w, p + "linear_attn.in_proj_b");
     lin(b, aa, h, w, p + "linear_attn.in_proj_a");
-    Tensor conv = arena.alloc_tensor(DType::kBF16, {t, gdn::kConvDim});
-    gdn::causal_conv1d_silu(qkv, w.at(p + "linear_attn.conv1d.weight").reshaped({gdn::kConvDim, gdn::kConvKernel}),
+    Tensor conv = arena.alloc_tensor(DType::kBF16, {t, conv_dim});
+    gdn::causal_conv1d_silu(qkv, w.at(p + "linear_attn.conv1d.weight").reshaped({conv_dim, gdn::kConvKernel}),
                             b.cu_dev, conv, stream);
-    Tensor g = arena.alloc_tensor(DType::kF32, {t, gdn::kNumVHeads});
-    Tensor beta = arena.alloc_tensor(DType::kBF16, {t, gdn::kNumVHeads});
+    Tensor g = arena.alloc_tensor(DType::kF32, {t, heads});
+    Tensor beta = arena.alloc_tensor(DType::kBF16, {t, heads});
     gdn::gates(aa, bb, w.at(p + "linear_attn.A_log"), w.at(p + "linear_attn.dt_bias"), g, beta, stream);
-    Tensor core = arena.alloc_tensor(DType::kBF16, {t, gdn::kNumVHeads, gdn::kHeadDim});
-    const std::size_t ws_bytes = gdn::chunk_gated_delta_rule_workspace_bytes(t);
+    Tensor core = arena.alloc_tensor(DType::kBF16, {t, heads, gdn::kHeadDim});
+    const std::size_t ws_bytes = gdn::chunk_gated_delta_rule_workspace_bytes(t, heads);
     void* ws = arena.alloc_stack(ws_bytes);
     gdn::chunk_gated_delta_rule(conv, g, beta, b.cu_dev, b.max_len, core, nullptr, ws, ws_bytes, stream);
     // RMSNormGated per 128-d head; z is the gate.
-    const Tensor z3 = z.reshaped({t, gdn::kNumVHeads, gdn::kHeadDim});
+    const Tensor z3 = z.reshaped({t, heads, gdn::kHeadDim});
     const Tensor& norm_w = w.at(p + "linear_attn.norm.weight");
     b.for_each_sequence([&](std::int64_t s, std::int64_t e) {
       kernels::rms_norm_gated_qwen(core.slice0(s, e), z3.slice0(s, e), norm_w, core.slice0(s, e), stream);
     });
-    const Tensor core2 = core.reshaped({t, gdn::kValueDim});
+    const Tensor core2 = core.reshaped({t, value_dim});
     quantize_input(b, core2);
     lin(b, y, core2, w, p + "linear_attn.out_proj");
   }
@@ -594,8 +575,8 @@ struct TextEncoder::Impl {
     norm(b, x, w.at(p + "post_attention_layernorm.weight"), h);
     {
       runtime::StackScope scope(arena);
-      Tensor gate = arena.alloc_tensor(DType::kBF16, {b.tokens, kIntermediate});
-      Tensor up = arena.alloc_tensor(DType::kBF16, {b.tokens, kIntermediate});
+      Tensor gate = arena.alloc_tensor(DType::kBF16, {b.tokens, shape.intermediate});
+      Tensor up = arena.alloc_tensor(DType::kBF16, {b.tokens, shape.intermediate});
       quantize_input(b, h);
       lin(b, gate, h, w, p + "mlp.gate_proj");
       lin(b, up, h, w, p + "mlp.up_proj");
@@ -661,7 +642,7 @@ void TextEncoder::Impl::load_host(const std::atomic<bool>* cancel) {
   if (!host_layers.empty()) return;
   const weights::HostMemory mem =
       opts.source == WeightSource::kHostPinned ? weights::HostMemory::kPinned : weights::HostMemory::kPlain;
-  std::vector<weights::HostGroup> loaded(kNumLayers);
+  std::vector<weights::HostGroup> loaded(shape.layers);
   std::vector<std::exception_ptr> errors(static_cast<std::size_t>(opts.reader_threads));
   int device = 0;
   MI_CUDA_CHECK(cudaGetDevice(&device));
@@ -671,7 +652,7 @@ void TextEncoder::Impl::load_host(const std::atomic<bool>* cancel) {
       threads.emplace_back([&, t] {
         try {
           MI_CUDA_CHECK(cudaSetDevice(device));
-          for (int i = t; i < kNumLayers; i += opts.reader_threads) {
+          for (int i = t; i < shape.layers; i += opts.reader_threads) {
             if (cancel != nullptr && cancel->load()) return;
             loaded[static_cast<std::size_t>(i)] = weights::load_group_to_host(readers, *layers[static_cast<std::size_t>(i)].group, mem);
           }
@@ -689,9 +670,9 @@ void TextEncoder::Impl::load_host(const std::atomic<bool>* cancel) {
 }
 
 std::vector<LayerPlan> TextEncoder::Impl::plan_layers(const std::vector<void*>& bufs) const {
-  std::vector<LayerPlan> plans(kNumLayers);
+  std::vector<LayerPlan> plans(shape.layers);
   std::vector<weights::UploadPiece> pieces;
-  for (int i = 0; i < kNumLayers; ++i) {
+  for (int i = 0; i < shape.layers; ++i) {
     LayerPlan& p = plans[static_cast<std::size_t>(i)];
     const weights::WeightGroup& g = *layers[static_cast<std::size_t>(i)].group;
     p.w = weights::plan_group_upload(g, bufs[static_cast<std::size_t>(i) % bufs.size()], weight_bytes, pieces);
@@ -720,7 +701,7 @@ void TextEncoder::Impl::reader_loop(std::size_t r, const std::vector<LayerPlan>&
   // The weight buffers were just carved out of the arena stack: work queued earlier on the compute stream may still
   // use that memory, so no copy may land before it is done.
   MI_CUDA_CHECK(cudaStreamWaitEvent(me.stream, buffers_free, 0));
-  for (int k = 0; k < kNumLayers; ++k) {
+  for (int k = 0; k < shape.layers; ++k) {
     const auto b = static_cast<std::size_t>(k % nbuf);
     if (hook) hook(static_cast<int>(r), k);
     if (k >= nbuf) {
@@ -751,7 +732,7 @@ void TextEncoder::Impl::reader_loop(std::size_t r, const std::vector<LayerPlan>&
     flush(me.stream);
     sync.set_enqueued(r, k + 1);
   }
-  if (hook) hook(static_cast<int>(r), kNumLayers);
+  if (hook) hook(static_cast<int>(r), shape.layers);
   MI_CUDA_CHECK(cudaEventRecord(me.end, me.stream));
   chunks = me.ring ? me.ring->stats().chunks - start.chunks : 0;
 }
@@ -774,7 +755,7 @@ void convert_linears_f16(weights::TensorMap& w, cudaStream_t stream) {
 // P2 path: load layer k, run it, synchronize, move on.
 void TextEncoder::Impl::run_layers_sync(const Batch& b, void* weight_buf, const Tensor& x, const Tensor& h,
                                         const Tensor& y, const EncodeOptions& options) {
-  for (int i = 0; i < kNumLayers; ++i) {
+  for (int i = 0; i < shape.layers; ++i) {
     // The previous layer ended with a synchronize: nothing is queued, so stopping here needs no cleanup.
     if (cancel_requested(options)) throw Cancelled();
     const Layer& l = layers[static_cast<std::size_t>(i)];
@@ -786,6 +767,7 @@ void TextEncoder::Impl::run_layers_sync(const Batch& b, void* weight_buf, const 
     convert_linears_f16(w, stream);
     t0 = Clock::now();
     run_layer(l, w, b, x, h, y);
+    if (i + 1 < shape.layers) capture(i + 1, x);
     if (options.layer_hook) options.layer_hook(i, x, stream);
     // Also guards the weight buffer: the next layer's upload overwrites it.
     MI_CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -799,7 +781,7 @@ void TextEncoder::Impl::run_layers_streaming(const std::vector<std::vector<std::
                                              const std::vector<void*>& bufs, const Tensor& x, const Tensor& h,
                                              const Tensor& y, const EncodeOptions& options) {
   std::vector<LayerPlan> plans = plan_layers(bufs);  const std::size_t nr = rd.size();
-  std::vector<std::vector<std::uint64_t>> layer_bytes(nr, std::vector<std::uint64_t>(kNumLayers, 0));
+  std::vector<std::vector<std::uint64_t>> layer_bytes(nr, std::vector<std::uint64_t>(shape.layers, 0));
   std::vector<std::uint64_t> chunks(nr, 0);
   StreamSync sync(static_cast<int>(nr));
   int device = 0;
@@ -830,7 +812,7 @@ void TextEncoder::Impl::run_layers_streaming(const std::vector<std::vector<std::
     stats.embed_s = seconds_since(t0);
     MI_CUDA_CHECK(cudaEventRecord(timing[kEvEmbedded], stream));
 
-    for (int k = 0; k < kNumLayers; ++k) {
+    for (int k = 0; k < shape.layers; ++k) {
       const auto buf = static_cast<std::size_t>(k % opts.weight_buffers);
       if (options.cancel != nullptr) {
         // Keep at most one layer queued ahead of the one the GPU runs, so a cancel takes effect within a layer.
@@ -843,6 +825,7 @@ void TextEncoder::Impl::run_layers_streaming(const std::vector<std::vector<std::
       convert_linears_f16(plans[static_cast<std::size_t>(k)].w, stream);
       MI_CUDA_CHECK(cudaEventRecord(timing[static_cast<std::size_t>(kEvLayerStart + k)], stream));
       run_layer(layers[static_cast<std::size_t>(k)], plans[static_cast<std::size_t>(k)].w, b, x, h, y);
+      if (k + 1 < shape.layers) capture(k + 1, x);
       if (options.layer_hook) options.layer_hook(k, x, stream);
       MI_CUDA_CHECK(cudaEventRecord(timing[static_cast<std::size_t>(kEvLayerEnd + k)], stream));
       MI_CUDA_CHECK(cudaEventRecord(compute_done[buf], stream));
@@ -864,7 +847,7 @@ void TextEncoder::Impl::run_layers_streaming(const std::vector<std::vector<std::
     std::rethrow_exception(sync.error);
   }
   for (std::size_t r = 0; r < nr; ++r) {
-    for (int k = 0; k < kNumLayers; ++k) stats.layer_bytes[static_cast<std::size_t>(k)] += layer_bytes[r][static_cast<std::size_t>(k)];
+    for (int k = 0; k < shape.layers; ++k) stats.layer_bytes[static_cast<std::size_t>(k)] += layer_bytes[r][static_cast<std::size_t>(k)];
     stats.read_chunks += chunks[r];
   }
 }
@@ -914,7 +897,6 @@ TextEncoder::TextEncoder(const QuantTextModel& model, runtime::DeviceArena& aren
   check_options(options);
   impl_->init_layers();
   const quant::QuantLinear& embed = model.embed_tokens();
-  if (embed.k != kHidden) fail("embed_tokens must have 4096 columns, got " + std::to_string(embed.k));
   impl_->vocab = embed.n;
   if (options.streaming) impl_->create_streaming_resources();
 }
@@ -922,7 +904,7 @@ TextEncoder::TextEncoder(const QuantTextModel& model, runtime::DeviceArena& aren
 // Allocation order and sizes as quant_scratch_bytes().
 void TextEncoder::Impl::alloc_quant_scratch(std::int64_t tokens) {
   if (qm == nullptr) return;
-  aux.assign(kNumLayers, {});
+  aux.assign(shape.layers, {});
   if (!qm->bf16_tensors().empty()) {
     auto* dst = static_cast<std::byte*>(arena.alloc_stack(aux_bytes(qm)));
     const std::string prefix = "language_model.layers.";
@@ -934,17 +916,17 @@ void TextEncoder::Impl::alloc_quant_scratch(std::int64_t tokens) {
       const char* digits = name.data() + prefix.size();
       const auto r = std::from_chars(digits, name.data() + name.size(), layer);
       if (!name.starts_with(prefix) || r.ec != std::errc() || r.ptr == digits || *r.ptr != '.' || layer < 0 ||
-          layer >= kNumLayers) {
+          layer >= shape.layers) {
         fail("tensor " + name + " belongs to no layer");
       }
-      const std::vector<std::int64_t>& shape = qm->bf16_shape(name);
-      aux[static_cast<std::size_t>(layer)].emplace(name, Tensor::view(dst, DType::kBF16, Device::kCUDA, shape.data(),
-                                                                       static_cast<int>(shape.size())));
+      const auto& dims = qm->bf16_shape(name);
+      aux[static_cast<std::size_t>(layer)].emplace(name, Tensor::view(dst, DType::kBF16, Device::kCUDA, dims.data(),
+                                                                       static_cast<int>(dims.size())));
       dst += runtime::align_up(bytes);
     }
   }
   if (quantized(qm)) {
-    xq = static_cast<std::int8_t*>(arena.alloc_stack(static_cast<std::size_t>(tokens * kIntermediate)));
+    xq = static_cast<std::int8_t*>(arena.alloc_stack(static_cast<std::size_t>(tokens * shape.intermediate)));
     xs = static_cast<float*>(arena.alloc_stack(static_cast<std::size_t>(tokens) * sizeof(float)));
   }
   if (qm->max_grouped_elems() > 0) {
@@ -973,14 +955,14 @@ void TextEncoder::Impl::check_decode() {
 }
 
 void TextEncoder::Impl::init_layers() {
-  for (int i = 0; i < kNumLayers; ++i) {
+  for (int i = 0; i < shape.layers; ++i) {
     layers.push_back(validate_layer(index, i, qm));
     weight_bytes = std::max(weight_bytes, weights::group_device_bytes(*layers.back().group));
   }
-  if (index.find_group(Component::kTextEncoder, "layers." + std::to_string(kNumLayers)) != nullptr) {
-    fail("bundle has more than " + std::to_string(kNumLayers) + " text encoder layers");
+  if (index.find_group(Component::kTextEncoder, "layers." + std::to_string(shape.layers)) != nullptr) {
+    fail("bundle has more than " + std::to_string(shape.layers) + " text encoder layers");
   }
-  check_tensor(single_tensor(index, "final_norm"), {kHidden});
+  check_tensor(single_tensor(index, "final_norm"), {shape.hidden});
   final_norm = index.find_group(Component::kTextEncoder, "final_norm");
 }
 
@@ -1018,32 +1000,38 @@ std::size_t workspace_bytes_impl(const weights::ModelIndex& index, const QuantTe
                                  std::span<const std::int64_t> lengths, const EncoderOptions& options) {
   using runtime::align_up;
   check_options(options);
+  const auto& shape = model_shape(qm);
   std::int64_t t = 0, max_len = 0;
   for (const std::int64_t s : lengths) {
     t += s;
     max_len = std::max(max_len, s);
   }
   std::size_t weight_bytes = 0;
-  for (int i = 0; i < kNumLayers; ++i) {
+  for (int i = 0; i < shape.layers; ++i) {
     weight_bytes = std::max(weight_bytes, weights::group_device_bytes(*validate_layer(index, i, qm).group));
   }
   single_tensor(index, "final_norm");
   const std::size_t norm_bytes = weights::group_device_bytes(*index.find_group(Component::kTextEncoder, "final_norm"));
+  const std::size_t layer_weights = static_cast<std::size_t>(device_buffers(options)) * align_up(weight_bytes) + align_up(norm_bytes);
   const auto rows = [&](std::int64_t cols, std::size_t elem) { return align_up(static_cast<std::size_t>(t * cols) * elem); };
   const std::size_t fixed = rows(kHidden, 2) +  // outputs
-                            static_cast<std::size_t>(device_buffers(options)) * align_up(weight_bytes) +
-                            align_up(kernels::Gemm::kWorkspaceBytes) + align_up(norm_bytes) +
+                            align_up(kernels::Gemm::kWorkspaceBytes) +
                             align_up((lengths.size() + 1) * sizeof(std::int32_t)) +
                             align_up(static_cast<std::size_t>(max_len * kernels::kQwenRopeDim) * 2) +
-                            3 * rows(kHidden, 2) +  // x, h, y
+                            3 * rows(shape.hidden, 2) +  // x, h, y
                             quant_scratch_bytes(qm, t);
-  const std::size_t attn = rows(kQgDim, 2) + 2 * rows(kKvDim, 2) + 2 * rows(kNumHeads * kAttnHeadDim, 2) +
-                           align_up(attention::flash_fwd_workspace_bytes(t, kNumHeads));
-  const std::size_t delta_net = 2 * rows(gdn::kConvDim, 2) + rows(gdn::kValueDim, 2) + 3 * rows(gdn::kNumVHeads, 2) +
-                          rows(gdn::kNumVHeads, 4) + rows(gdn::kNumVHeads * gdn::kHeadDim, 2) +
-                          align_up(gdn::chunk_gated_delta_rule_workspace_bytes(t));
-  const std::size_t mlp = 2 * rows(kIntermediate, 2);
-  return fixed + std::max({attn, delta_net, mlp});
+  const auto attn_dim = shape.heads * kAttnHeadDim, kv_dim = shape.kv_heads * kAttnHeadDim;
+  const std::size_t attn = 4 * rows(attn_dim, 2) + 2 * rows(kv_dim, 2) +
+                           align_up(attention::flash_fwd_workspace_bytes(t, shape.heads));
+  const auto value_dim = shape.value_heads * gdn::kHeadDim;
+  const std::size_t delta_net = 2 * rows(2 * gdn::kKeyDim + value_dim, 2) + 2 * rows(value_dim, 2) +
+                               3 * rows(shape.value_heads, 2) + rows(shape.value_heads, 4) +
+                               align_up(gdn::chunk_gated_delta_rule_workspace_bytes(t, shape.value_heads));
+  const std::size_t mlp = 2 * rows(shape.intermediate, 2);
+  const auto* projection = qm != nullptr ? qm->projection() : nullptr;
+  const auto layer_peak = layer_weights + std::max({attn, delta_net, mlp});
+  return fixed + (projection != nullptr ? projection->capture_bytes(t) : 0) +
+         std::max(layer_peak, projection != nullptr ? projection->finish_bytes(max_len) : 0);
 }
 
 std::size_t host_bytes_impl(const weights::ModelIndex& index, const QuantTextModel* qm, const EncoderOptions& options) {
@@ -1054,7 +1042,7 @@ std::size_t host_bytes_impl(const weights::ModelIndex& index, const QuantTextMod
              ring_slot_bytes(options);
   }
   if (host_resident(options)) {
-    for (int i = 0; i < kNumLayers; ++i) total += weights::host_group_bytes(*validate_layer(index, i, qm).group);
+    for (int i = 0; i < model_shape(qm).layers; ++i) total += weights::host_group_bytes(*validate_layer(index, i, qm).group);
   }
   return total;
 }
@@ -1081,7 +1069,7 @@ void TextEncoder::adopt_host(std::vector<weights::HostGroup> layers) {
   if (!host_resident(impl_->opts)) {
     throw std::invalid_argument("qwen35_text::adopt_host: the encoder's weight source is not host-resident");
   }
-  if (layers.size() != static_cast<std::size_t>(kNumLayers)) {
+  if (layers.size() != static_cast<std::size_t>(impl_->shape.layers)) {
     throw std::invalid_argument("qwen35_text::adopt_host: one group per layer expected");
   }
   for (std::size_t i = 0; i < layers.size(); ++i) {
@@ -1111,6 +1099,10 @@ std::uint64_t TextEncoder::numerics() const { return numerics_id(precision()); }
 std::vector<Tensor> TextEncoder::encode(const std::vector<std::vector<std::int32_t>>& sequences,
                                         const EncodeOptions& options) {
   Impl& m = *impl_;
+  const MiniProjection* projection = m.qm != nullptr ? m.qm->projection() : nullptr;
+  if (projection != nullptr && options.vision != nullptr) {
+    throw std::invalid_argument("Mini Encoder does not support vision tokens");
+  }
   const auto t_start = Clock::now();
   if (sequences.empty()) throw std::invalid_argument("qwen35_text::encode: no sequences");
   Batch b;
@@ -1130,7 +1122,7 @@ std::vector<Tensor> TextEncoder::encode(const std::vector<std::vector<std::int32
   const auto n = static_cast<std::int64_t>(sequences.size());
   m.stats = EncodeStats{};
   m.stats.tokens = b.tokens;
-  m.stats.layer_bytes.assign(kNumLayers, 0);
+  m.stats.layer_bytes.assign(m.shape.layers, 0);
   const bool streaming = m.opts.streaming;
   if (host_resident(m.opts) && m.host_layers.empty()) {
     const auto t0 = Clock::now();
@@ -1141,14 +1133,11 @@ std::vector<Tensor> TextEncoder::encode(const std::vector<std::vector<std::int32
   // Outputs first, so they survive the scratch rollback below. On failure nothing stays allocated.
   const std::size_t mark = m.arena.mark();
   Tensor out = m.arena.alloc_tensor(DType::kBF16, {b.tokens, kHidden});
+  unsigned invalid_projection = 0;
   m.hooks = &options;
   try {
     runtime::StackScope scratch(m.arena);
-    std::vector<void*> weight_bufs;
-    for (int i = 0; i < device_buffers(m.opts); ++i) weight_bufs.push_back(m.arena.alloc_stack(m.weight_bytes));
     m.gemm_ws = m.arena.alloc_stack(kernels::Gemm::kWorkspaceBytes);
-    const std::size_t norm_bytes = weights::group_device_bytes(*m.final_norm);
-    void* norm_buf = m.arena.alloc_stack(norm_bytes);
 
     b.cu_dev = m.arena.alloc_tensor(DType::kI32, {n + 1});
     std::vector<std::int32_t> cu32(b.cu.begin(), b.cu.end());
@@ -1171,37 +1160,50 @@ std::vector<Tensor> TextEncoder::encode(const std::vector<std::vector<std::int32
       }
     }
 
-    Tensor x = m.arena.alloc_tensor(DType::kBF16, {b.tokens, kHidden});  // residual stream
-    Tensor h = m.arena.alloc_tensor(DType::kBF16, {b.tokens, kHidden});
-    Tensor y = m.arena.alloc_tensor(DType::kBF16, {b.tokens, kHidden});
+    Tensor x = m.arena.alloc_tensor(DType::kBF16, {b.tokens, m.shape.hidden});  // residual stream
+    Tensor h = m.arena.alloc_tensor(DType::kBF16, {b.tokens, m.shape.hidden});
+    Tensor y = m.arena.alloc_tensor(DType::kBF16, {b.tokens, m.shape.hidden});
     m.alloc_quant_scratch(b.tokens);
+    if (projection != nullptr) m.projection_work = projection->begin(m.arena, b.tokens, m.stream);
 
-    // The final norm (16 KiB) is loaded up front in both modes.
-    auto t0 = Clock::now();
-    const weights::TensorMap fw = m.load(*m.final_norm, norm_buf, norm_bytes);
-    const double norm_load_s = seconds_since(t0);
-
-    if (streaming) {
-      m.run_layers_streaming(sequences, b, weight_bufs, x, h, y, options);
-    } else {
-      m.stats.weight_load_s += norm_load_s;
+    Clock::time_point t0;
+    {
+      // The projection reuses the decoder weight buffers after the last layer and final norm.
+      runtime::StackScope layers(m.arena);
+      std::vector<void*> weight_bufs;
+      for (int i = 0; i < device_buffers(m.opts); ++i) weight_bufs.push_back(m.arena.alloc_stack(m.weight_bytes));
+      const std::size_t norm_bytes = weights::group_device_bytes(*m.final_norm);
+      void* norm_buf = m.arena.alloc_stack(norm_bytes);
       t0 = Clock::now();
-      m.gather_embeddings(sequences, x);
-      m.inject_vision(b, x);
-      m.stats.embed_s = seconds_since(t0);
-      m.run_layers_sync(b, weight_bufs.front(), x, h, y, options);
-    }
+      const weights::TensorMap fw = m.load(*m.final_norm, norm_buf, norm_bytes);
 
-    t0 = Clock::now();
-    m.norm(b, x, fw.begin()->second, out);
+      if (streaming) {
+        m.run_layers_streaming(sequences, b, weight_bufs, x, h, y, options);
+      } else {
+        m.stats.weight_load_s += seconds_since(t0);
+        t0 = Clock::now();
+        m.gather_embeddings(sequences, x);
+        m.inject_vision(b, x);
+        m.stats.embed_s = seconds_since(t0);
+        m.run_layers_sync(b, weight_bufs.front(), x, h, y, options);
+      }
+
+      t0 = Clock::now();
+      m.norm(b, x, fw.begin()->second, projection != nullptr ? h : out);
+    }
+    if (projection != nullptr) {
+      m.capture(m.shape.layers, h);
+      projection->finish(m.projection_work, b.cu, b.max_len, out, m.arena, m.gemm, m.gemm_ws, invalid_projection, m.stream);
+    }
     if (streaming) MI_CUDA_CHECK(cudaEventRecord(m.timing[Impl::kEvEnd], m.stream));
     MI_CUDA_CHECK(cudaStreamSynchronize(m.stream));
+    if (invalid_projection != 0) throw std::runtime_error("Mini Encoder projection produced a non-finite value");
     if (streaming) {
       // GPU timeline: compute = layer bodies + final norm; wait = gaps before each layer (weights not there yet);
       // loading = first read start to the last reader's last copy.
       const auto ev = [&](int i) { return m.timing[static_cast<std::size_t>(i)]; };
-      double compute_ms = elapsed_ms(ev(Impl::kEvLayerEnd + kNumLayers - 1), ev(Impl::kEvEnd)), wait_ms = 0, load_ms = 0;
-      for (int k = 0; k < kNumLayers; ++k) {
+      double compute_ms = elapsed_ms(ev(Impl::kEvLayerEnd + m.shape.layers - 1), ev(Impl::kEvEnd)), wait_ms = 0, load_ms = 0;
+      for (int k = 0; k < m.shape.layers; ++k) {
         compute_ms += elapsed_ms(ev(Impl::kEvLayerStart + k), ev(Impl::kEvLayerEnd + k));
         wait_ms += elapsed_ms(ev(k == 0 ? Impl::kEvEmbedded : Impl::kEvLayerEnd + k - 1), ev(Impl::kEvLayerStart + k));
       }
@@ -1222,6 +1224,7 @@ std::vector<Tensor> TextEncoder::encode(const std::vector<std::vector<std::int32
     m.gemm_ws = nullptr;
     m.hooks = nullptr;
   } catch (...) {
+    if (projection != nullptr) cudaStreamSynchronize(m.stream);
     m.hooks = nullptr;
     m.release_quant_scratch();
     m.gemm_ws = nullptr;

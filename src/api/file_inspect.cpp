@@ -236,7 +236,8 @@ void describe_dit_tiers(planner::Precision precision, bool nvfp4_kernels, FileIn
   constexpr std::pair<mi_tier, planner::Tier> kTiers[] = {{MI_TIER_REFERENCE, planner::Tier::kReference},
                                                           {MI_TIER_HIGH, planner::Tier::kHigh},
                                                           {MI_TIER_TURBO, planner::Tier::kTurbo}};
-  // The tiers' default attention depends on the GPU (q8_fp8 needs FP8): the reason names both choices.
+  // Inspection is GPU-independent. A bf16 DiT with a bf16 encoder needs explicit 8-bit attention for High on
+  // pre-Ampere GPUs, while quantized weights can use those devices' exact default.
   constexpr std::string_view kDefaultQ8 = "q8_fp8 attention";
   for (const auto& [c, t] : kTiers) {
     try {
@@ -246,9 +247,10 @@ void describe_dit_tiers(planner::Precision precision, bool nvfp4_kernels, FileIn
       const planner::Precision p =
           !target ? precision : target->quantized() ? planner::Precision::kInt8 : planner::Precision::kBf16;
       std::string reason = planner::resolve_tier(t, std::nullopt, p, {}, false, nvfp4_kernels).reason;
-      if (reason.ends_with(kDefaultQ8)) {
+      if (reason.ends_with(kDefaultQ8) && p != planner::Precision::kNvfp4) {
         reason.replace(reason.size() - kDefaultQ8.size(), kDefaultQ8.size(),
-                       "8-bit attention (q8_fp8; q8_fp16 on GPUs without FP8)");
+                       p == planner::Precision::kBf16 ? "8-bit attention required with a bf16 text encoder"
+                                                      : "attention defaults to exact before Ampere, q8_fp8 or q8_fp16 otherwise");
       }
       if (precision == planner::Precision::kNvfp4) reason += " (RTX 50 only)";
       if (target) reason += " (" + pipeline::gguf_runs_as(*gguf, *target) + ")";

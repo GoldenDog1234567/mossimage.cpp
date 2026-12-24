@@ -196,6 +196,15 @@ struct Request {
     bool enabled() const { return !images.empty(); }
   } references;
 
+  // SnapRef Moss TA uses the same reference image inputs, with its own image-only attention.
+  struct SnapReference {
+    std::filesystem::path adapter;
+    std::string mode = "auto";
+    float strength = 1.0f;
+    float fidelity = 1.0f;
+    bool enabled() const { return !adapter.empty() && strength != 0.0f; }
+  } snapref;
+
   // Vision references (MI_CAP_VISION_REFERENCES): images the text encoder's vision tower puts at the start of the
   // prompt (models/qwen35_vision), each resized to fit max_pixels (Lanczos, sides on the 32-px grid). The negative
   // prompt gets them too only with in_negative. Needs a text encoder file that carries the tower. Empty: none.
@@ -300,6 +309,7 @@ struct PipelineOptions {
   //     vae/diffusion_pytorch_model.safetensors, read directly, which it then needs.
   std::filesystem::path dit_file;
   std::filesystem::path text_encoder_file;
+  std::filesystem::path mini_encoder_projection;  // requires a student in text_encoder_file
   std::filesystem::path vae_file;
   // P6 step 41: a step-embedder replacement (moss_dit::load_time_embedding, e.g. a distill bundle's
   // time_embedding.safetensors) applied to whichever DiT is loaded, computed in fp32 (MossDit::set_time_embedding).
@@ -350,6 +360,7 @@ struct Timings {
   // and every pass's prefill (before its first step; not in denoise_s or step_s).
   double reference_encode_s = 0;
   double reference_prefill_s = 0;
+  double snapref_setup_s = 0;
   double total_s = 0;
   std::vector<double> step_s;  // every sampling step, both passes of a hires fix
 };
@@ -478,6 +489,7 @@ struct Result {
   std::string time_embedding;  // PipelineOptions::time_embedding_file when a replacement step embedder ran (else empty)
   std::string te_source;     // the bundle's text_encoder directory or PipelineOptions::text_encoder_file
   std::string te_precision;  // qwen35_text::precision_name: "bf16", "int8_convrot", "w4a8"
+  std::string te_projection; // Mini Encoder projection file, if used
   std::string te_note;       // e.g. a pinned host copy that could not be allocated (the encoder streamed instead)
   std::string preload_note;  // preload(): what it did not load and why (e.g. a DiT the plan parks for the encoder)
   std::string vae_source;    // the bundle's vae directory or PipelineOptions::vae_file
@@ -506,6 +518,8 @@ struct Result {
     std::size_t cache_bytes = 0;
     int prefills = 0;
     std::string encode_schedule;
+    std::string snapref_bank;
+    int cache_hits = 0;
   } references;
   std::vector<std::string> reference_warnings;
   DitStreamStats dit_stream;

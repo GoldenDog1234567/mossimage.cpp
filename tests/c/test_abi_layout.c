@@ -78,7 +78,7 @@ int main(void) {
   FIELD(mi_probe_info, cublaslt_path, 600);
   FIELD(mi_probe_info, cublaslt_error, 1112);
 
-  SIZE(mi_engine_params, 160);
+  SIZE(mi_engine_params, 168);
   FIELD(mi_engine_params, struct_size, 0);
   FIELD(mi_engine_params, model_path, 8);
   FIELD(mi_engine_params, model_format, 16);
@@ -106,6 +106,7 @@ int main(void) {
   FIELD(mi_engine_params, certificate_dirs_count, 144);
   FIELD(mi_engine_params, dit_direct_io, 152);
   FIELD(mi_engine_params, te_host_pin, 156);
+  FIELD(mi_engine_params, mini_encoder_projection, 160); /* the 2.0.0 layout ends here (160 bytes) */
 
   SIZE(mi_progress, 56);
   FIELD(mi_progress, struct_size, 0);
@@ -118,7 +119,7 @@ int main(void) {
   FIELD(mi_progress, fraction, 40);
   FIELD(mi_progress, eta_seconds, 48);
 
-  SIZE(mi_gen_params, 464);
+  SIZE(mi_gen_params, 496);
   FIELD(mi_gen_params, struct_size, 0);
   FIELD(mi_gen_params, prompt, 8);
   FIELD(mi_gen_params, negative_prompt, 16);
@@ -188,9 +189,13 @@ int main(void) {
   FIELD(mi_gen_params, vision_max_pixels, 424);
   FIELD(mi_gen_params, vision_weight, 432);
   FIELD(mi_gen_params, vision_in_negative, 440);
+  FIELD(mi_gen_params, _reserved7, 444); /* the 2.3.0 layout up to here is 448 bytes */
   FIELD(mi_gen_params, vision_start, 448);
-  FIELD(mi_gen_params, vision_stop, 456);
-  FIELD(mi_gen_params, _reserved7, 444);
+  FIELD(mi_gen_params, vision_stop, 456); /* the 2.3.0 layout ends here (464 bytes) */
+  FIELD(mi_gen_params, snapref_adapter, 464);
+  FIELD(mi_gen_params, snapref_mode, 472);
+  FIELD(mi_gen_params, snapref_strength, 480);
+  FIELD(mi_gen_params, snapref_fidelity, 488); /* the 2.4.0 layout ends here (496 bytes) */
 
   SIZE(mi_reference_image, 24); /* array element without struct_size: frozen */
   FIELD(mi_reference_image, image, 0);
@@ -507,6 +512,8 @@ int main(void) {
   check("MI_CAP_CHECK", MI_CAP_CHECK, 0x100000u);
   check("MI_CHECK_STAGE_GENERATE", MI_CHECK_STAGE_GENERATE, 2);
   check("MI_CHECK_TEXT_NOTES", MI_CHECK_TEXT_NOTES, 5);
+  check("MI_ATTENTION_Q8_FP8_F32ACC", MI_ATTENTION_Q8_FP8_F32ACC, 5);
+  check("MI_ATTENTION_Q8_DP4A", MI_ATTENTION_Q8_DP4A, 6);
 
   printf("%s: C struct layouts %s the frozen ABI %d table\n", failures ? "FAIL" : "ok",
          failures ? "differ from" : "match", MI_ABI_VERSION);

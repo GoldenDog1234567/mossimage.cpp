@@ -13,6 +13,7 @@
 #include "kernels/attention/flash_attention.h"
 #include "kernels/basic/elementwise.h"
 #include "kernels/basic/gemm.h"
+#include "kernels/sm75/sm75.h"
 #include "kernels/vision/vision.h"
 #include "util/xxh64.h"
 #include "weights/safetensors.h"
@@ -393,10 +394,17 @@ Tensor VisionEncoder::encode(const std::vector<Prepared>& images, runtime::Devic
       return t;
     };
     std::map<std::string, Tensor, std::less<>> dev;
+    const bool fp16_weights = kernels::sm75::fp16_weights();
     for (const auto& [name, t] : m.tensors) {
       if (name.ends_with(".comfy_quant") || name == "pos_embed.weight") continue;
       Tensor d = arena.alloc_tensor(t.dtype, {static_cast<std::int64_t>(t.bytes.size() / dtype_size(t.dtype))});
       MI_CUDA_CHECK(cudaMemcpyAsync(d.data, t.bytes.data(), t.bytes.size(), cudaMemcpyHostToDevice, stream));
+      constexpr std::string_view kWeightSuffix = ".weight";
+      if (fp16_weights && t.dtype == DType::kBF16 &&
+          (name == "patch_embed.proj.weight" ||
+           (name.ends_with(kWeightSuffix) && m.linears.contains(name.substr(0, name.size() - kWeightSuffix.size()))))) {
+        kernels::sm75::convert_weight_inplace(d, stream);
+      }
       dev.emplace(name, d);
     }
     Tensor dq = arena.alloc_tensor(DType::kBF16, {static_cast<std::int64_t>(kDim) * 4 * kDim * 4});
@@ -409,6 +417,7 @@ Tensor VisionEncoder::encode(const std::vector<Prepared>& images, runtime::Devic
         w = Tensor::view(dq.data, DType::kBF16, Device::kCUDA, {l.n, l.k});
         kernels::vision::dequantize_convrot(dev.at(module + ".weight").reshaped({l.n, l.k}), dev.at(module + ".weight_scale"),
                                             l.group, w, stream);
+        kernels::sm75::convert_weight_inplace(w, stream);
       } else {
         w = dev.at(module + ".weight").reshaped({l.n, l.k});
       }

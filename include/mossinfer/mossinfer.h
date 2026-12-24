@@ -74,8 +74,8 @@ extern "C" {
 /* ------------------------------------------------------------------------------------------------ version */
 
 #define MI_VERSION_MAJOR 2
-#define MI_VERSION_MINOR 3
-#define MI_VERSION_PATCH 1
+#define MI_VERSION_MINOR 4
+#define MI_VERSION_PATCH 0
 /* Incremented on every incompatible change of the binary interface (see the conventions above). */
 #define MI_ABI_VERSION 1
 
@@ -165,6 +165,12 @@ MOSSINFER_API const char* mi_last_error_message(void);
  * vision_start / vision_stop (the 464-byte mi_gen_params) limit them to a window of the steps. A build with
  * MI_CAP_VISION_REFERENCES but not this faded the images toward gray with vision_weight. */
 #define MI_CAP_VISION_GUIDANCE 0x400000u
+/* SnapRef Moss TA adapters (mi_gen_params.snapref_*): the adapter reads the reference images with its own attention. A
+ * SnapRef request needs reference_images and cannot be combined with runtime LoRAs, Control or vision references. */
+#define MI_CAP_SNAPREF 0x800000u
+/* mi_engine_params.mini_encoder_projection: a MOSS Image Mini Encoder student in text_encoder_file, projected to the
+ * MOSS text features. */
+#define MI_CAP_MINI_ENCODER 0x1000000u
 
 /* Bit set of MI_CAP_* features this build implements. */
 MOSSINFER_API uint32_t mi_capabilities(void);
@@ -254,14 +260,15 @@ typedef enum mi_block_path {
 
 /* Quality tier (MI_CAP_TIERS), the caller's choice. The weights fix the GEMM precision (an INT8 DiT runs INT8 GEMMs);
  * the tier decides the attention kernel. HIGH and TURBO default to Q8_FP8 where the GPU has FP8 (compute capability
- * 8.9+), else Q8_FP16; mi_engine_params.attention overrides it. A tier the loaded models cannot run fails
+ * 8.9+), Q8_FP16 on other Ampere or newer GPUs, and EXACT on older GPUs; mi_engine_params.attention overrides it.
+ * A tier the loaded models cannot run fails
  * mi_generate() with MI_ERR_INVALID_ARGUMENT, naming the reason. */
 typedef enum mi_tier {
   /* Reserved since 2.0: mi_engine_create() refuses it with MI_ERR_INVALID_ARGUMENT (choose one of the tiers below). */
   MI_TIER_AUTO = 0,
   MI_TIER_REFERENCE = 1, /* the DiT's bf16 GEMMs, exact attention; refused for quantized DiT or text encoder files */
-  MI_TIER_HIGH = 2,      /* the loaded DiT's GEMMs (INT8 or bf16) plus 8-bit attention; refused for a 4-bit DiT */
-  /* a 4-bit DiT (INT4 or NVFP4 file): its 4-bit GEMMs plus 8-bit attention; refused for any other DiT. NVFP4 runs on an
+  MI_TIER_HIGH = 2,      /* INT8 or bf16 DiT; all-bf16 weights need 8-bit attention for HIGH */
+  /* a 4-bit DiT (INT4 or NVFP4 file): its 4-bit GEMMs, attention as for HIGH; refused for any other DiT. NVFP4 runs on an
    * RTX 50 (compute capability 12.0) only; elsewhere the file is refused with MI_ERR_MODEL. */
   MI_TIER_TURBO = 3,
   MI_TIER_MAX_ENUM = 0x7fffffff
@@ -275,6 +282,7 @@ typedef enum mi_attention {
   MI_ATTENTION_Q8_FP16_F32ACC = 3,
   MI_ATTENTION_Q8_FP8 = 4,
   MI_ATTENTION_Q8_FP8_F32ACC = 5,
+  MI_ATTENTION_Q8_DP4A = 6, /* Pascal sm_61/62 only: INT8 QK, FP32 softmax and P·V; opt in on HIGH or TURBO */
   MI_ATTENTION_MAX_ENUM = 0x7fffffff
 } mi_attention;
 
@@ -356,10 +364,16 @@ typedef struct mi_engine_params {
   size_t certificate_dirs_count;
   mi_direct_io dit_direct_io;      /* default MI_DIRECT_IO_AUTO; see mi_direct_io for its interplay with direct_io */
   mi_te_host_pin te_host_pin;      /* default MI_TE_HOST_PIN_AUTO */
+  /* Fields after the 160-byte layout (2.4, MI_CAP_MINI_ENCODER). */
+  /* A MOSS Image Mini Encoder linear projection (safetensors) for a student text encoder in text_encoder_file: the
+   * student's declared taps are projected to the 4096-wide MOSS conditioning. NULL or "" = none (text_encoder_file must
+   * then be a MOSS text encoder). The projection's identity joins the embedding cache key. */
+  const char* mini_encoder_projection;
 } mi_engine_params;
 
 /* Fills the first `struct_size` bytes of `params` with the defaults. struct_size is sizeof(mi_engine_params) of the
- * caller's header: 160, 136 (1.0.0), 120 (an earlier 0.2.0 header) or 80 (0.1.0). */
+ * caller's header: 168 (2.4, with mini_encoder_projection), 160 (2.3), 136 (1.0.0), 120 (an earlier 0.2.0 header) or
+ * 80 (0.1.0). */
 MOSSINFER_API mi_status mi_engine_params_init(mi_engine_params* params, size_t struct_size);
 
 /* Creates an engine on `params->device_index`. Checks the parameters, the model path and that the component files exist
@@ -462,9 +476,9 @@ typedef enum mi_lora_placement {
   MI_LORA_PLACEMENT_MAX_ENUM = 0x7fffffff
 } mi_lora_placement;
 
-/* One reference image of an edit adapter (MI_CAP_REFERENCE_IMAGES). A fixed 24-byte layout without struct_size. The
- * image comes as pixels (1, 3 or 4 channels: converted like PIL convert("RGB"), alpha dropped) or as a PNG / JPEG file
- * (read as RGB, EXIF orientation applied), exactly one of the two. */
+/* One reference image of an edit or SnapRef adapter (MI_CAP_REFERENCE_IMAGES). A fixed 24-byte layout without
+ * struct_size. The image comes as pixels (1, 3 or 4 channels) or as a PNG / JPEG file, exactly one of the two.
+ * JPEG EXIF orientation is applied. Edit references are converted to RGB; SnapRef retains alpha. */
 typedef struct mi_reference_image {
   const mi_image* image;  /* NULL = use image_path */
   const char* image_path; /* UTF-8; NULL or "" = use image */
@@ -679,12 +693,28 @@ typedef struct mi_gen_params {
    * images. */
   double vision_start;
   double vision_stop;
+  /* Fields after the 464-byte layout (2.4, MI_CAP_SNAPREF). A SnapRef Moss TA adapter (safetensors) that reads the
+   * request's reference_images with independent attention instead of the edit adapter's path. It needs at least one
+   * reference image; at most four, each fit within reference_max_edge. An active adapter cannot be combined with runtime
+   * LoRAs, baked edit adapters, Control, vision references, a replacement time embedding or a separate SLG row.
+   * uncond_skip_layers remains available. The file must exist. NULL or "" = none. */
+  const char* snapref_adapter;
+  /* The adapter's bank: "auto" (default: the adapter's own, "style" for a v4 style arm), "character", "style" or the
+   * embedded "multi" (at least two reference images). A bank the file does not carry fails mi_generate() with
+   * MI_ERR_MODEL. NULL or "" = "auto". */
+  const char* snapref_mode;
+  /* The adapter's strength: finite and >= 0. Default 1 (as trained); 0 turns the adapter off (with nothing reading the
+   * references, the request plans as if they were not there). */
+  double snapref_strength;
+  /* [0, 1]: the share of the adapter applied to the positive CFG row only (1, the default) versus both rows (0). */
+  double snapref_fidelity;
 } mi_gen_params;
 
 /* Fills the first `struct_size` bytes of `params` with the defaults. struct_size is sizeof(mi_gen_params) of the
- * caller's header: 376, 320 (the 1.0.0 header), 240 (an earlier 0.2.0 header), or 168 for a program built against
- * the 0.1.0 header (whose generations then keep the 0.1.0 behaviour: save_metadata and include_prompts are 0). The
- * fields after an older size keep their defaults (for 320 bytes: no control adapter, accelerators off).
+ * caller's header: 496 (2.4, with snapref_adapter .. snapref_fidelity), 464 (2.3), 448, 408, 376, 320 (the 1.0.0
+ * header), 240 (an earlier 0.2.0 header), or 168 for a program built against the 0.1.0 header (whose generations then
+ * keep the 0.1.0 behaviour: save_metadata and include_prompts are 0). The fields after an older size keep their
+ * defaults (for 320 bytes: no control adapter, accelerators off).
  *
  * Unset markers. At 376 and 320 bytes, init leaves the context-dependent fields unset, and each resolves when the
  * request is checked:
@@ -698,9 +728,9 @@ typedef struct mi_gen_params {
  * The older sizes keep their init values: steps 50 and cfg 3.0 (168 and 240 bytes; a strength there resolves to 1.0:
  * they cannot carry an init image). */
 MOSSINFER_API mi_status mi_gen_params_init(mi_gen_params* params, size_t struct_size);
-/* Checks `params` the way mi_generate() does, without an engine or GPU: the existence of the LoRA, dataspace and
- * control adapter files, the image inputs (control images included) and the distill bundle (opened, its dataspace
- * file read) included. Image inputs are checked (sizes, channels, file existence and size) but neither copied nor
+/* Checks `params` the way mi_generate() does, without an engine or GPU: the existence of the LoRA, dataspace, control
+ * adapter and SnapRef adapter files, the image inputs (control images included) and the distill bundle (opened, its
+ * dataspace file read) included. Image inputs are checked (sizes, channels, file existence and size) but neither copied nor
  * decoded. Left to mi_generate(): the match of a distill bundle's time embedding with the engine's, and the control
  * adapter's format and kinds. MI_ERR_INVALID_ARGUMENT names the problem; a malformed distill bundle or dataspace file
  * is MI_ERR_MODEL. It checks a generation's request, which needs a prompt: to check a mi_engine_preload() request
@@ -1090,10 +1120,9 @@ typedef struct mi_file_info {
   /* A loadable DiT: BF16, INT8, W4A4 or NVFP4, as mi_tier_info.dit_precision; a loadable text encoder: BF16, INT8 or W4A8;
    * else BF16. */
   mi_precision precision;
-  /* A loadable DiT: bit (1u << tier) for each mi_tier mi_generate() accepts for it, with the bundle's bf16 text encoder
-   * (a quantized one refuses MI_TIER_REFERENCE too) and no explicit attention: the same decision generate makes, on
-   * every GPU the engine supports (an NVFP4 DiT is judged for an RTX 50, the only GPU that loads it). Bit 0
-   * (MI_TIER_AUTO) is never set. 0 otherwise. */
+  /* A loadable DiT: bit (1u << tier) for each compatible mi_tier, assuming a bf16 text encoder and available 8-bit
+   * attention. GPU-independent: use mi_check() for a particular device and attention setting. An NVFP4 DiT is judged
+   * for an RTX 50. Bit 0 (MI_TIER_AUTO) is never set. 0 otherwise. */
   uint32_t tiers;
   int32_t lora_rank;            /* LoRA, control adapter: the largest rank of its low-rank adapters; 0 without */
   /* adapters on the DiT, as mi_lora_report.adapters (a fused qkv adapter counts as three) */
@@ -1136,10 +1165,9 @@ MOSSINFER_API const char* mi_file_report_text(const mi_file_report* report, mi_f
 /* A control adapter's kind `index` in [0, control_kind_count), in channel order: the strings mi_control_image.kind
  * (and MI_TEXT_CONTROL_KINDS) use. Owned by the report. NULL for a NULL report or an index out of range. */
 MOSSINFER_API const char* mi_file_report_control_kind(const mi_file_report* report, int32_t index);
-/* The engine's tier decision for a loadable DiT: what `tier` would run (e.g. "High tier: INT8 ConvRot GEMMs, 8-bit
- * attention (q8_fp8; q8_fp16 on GPUs without FP8)", with "(RTX 50 only)" for an NVFP4 file) when mi_file_info.tiers has
- * its bit, else why the engine refuses it (MI_TIER_AUTO: reserved); for other files, why there is no tier. Owned by the
- * report. NULL for a NULL report or an unknown tier. */
+/* The engine's tier decision for a loadable DiT: what `tier` would run (with "(RTX 50 only)" for an NVFP4 file) when
+ * mi_file_info.tiers has its bit, else why the engine refuses it (MI_TIER_AUTO: reserved); for other files, why there
+ * is no tier. Owned by the report. NULL for a NULL report or an unknown tier. */
 MOSSINFER_API const char* mi_file_report_tier_reason(const mi_file_report* report, mi_tier tier);
 /* NULL is a no-op. */
 MOSSINFER_API void mi_file_report_free(mi_file_report* report);

@@ -50,6 +50,10 @@ struct PrepParams {
 };
 void preprocess(const PrepParams& p, cudaStream_t stream);
 
+// Pascal sm_61/62: uses the original V and per-row Q/K scales. No V copy or statistics scratch.
+void run_dp4a(const PrepParams& p, void* out, std::int64_t out_row, std::int64_t out_head, float scale,
+              cudaStream_t stream, cudaEvent_t prepass_done);
+
 // The attention kernels (q8_attn_f16.cu, q8_attn_f8.cu). Strides in elements of the respective buffer.
 struct AttnParams {
   const std::int8_t* q = nullptr;

@@ -171,7 +171,7 @@ void run(const char* name, const Shape& s, const Tensor& x, const Tensor& w, con
 }  // namespace
 
 std::size_t encoder_conv2d_workspace_bytes(const Tensor& x, const Tensor& w, ConvMath math) {
-  if (kernels::sm75::turing()) return 0;  // the fp32 SIMT path keeps no workspace
+  if (kernels::sm75::fp16_weights()) return 0;  // the fp32 SIMT path keeps no workspace
   if (math == ConvMath::kTf32) return conv2d_workspace_bytes(x, w);
   const Tensor y = Tensor::view(nullptr, DType::kF32, Device::kCUDA, {x.dim(0), x.dim(1), x.dim(2), w.dim(0)});
   return workspace_for<SameX3>(check("encoder_conv2d", x, w, y, 1), x, w, y);
@@ -179,7 +179,7 @@ std::size_t encoder_conv2d_workspace_bytes(const Tensor& x, const Tensor& w, Con
 
 void encoder_conv2d(const Tensor& x, const Tensor& w, const Tensor& bias, const Tensor* residual, const Tensor& y,
                     void* workspace, std::size_t workspace_bytes, ConvMath math, cudaStream_t stream) {
-  if (kernels::sm75::turing()) {  // sm_7x: the decoder's fp32 SIMT conv (conv2d dispatches Turing and Volta)
+  if (kernels::sm75::fp16_weights()) {  // the decoder's pre-Ampere fp32 convolution
     check_operands("encoder_conv2d", check("encoder_conv2d", x, w, y, 1), x, w, bias, residual, y);
     conv2d(x, w, bias, residual, y, workspace, workspace_bytes, stream);
     return;
@@ -193,14 +193,14 @@ void encoder_conv2d(const Tensor& x, const Tensor& w, const Tensor& bias, const 
 }
 
 std::size_t conv2d_down_workspace_bytes(const Tensor& x, const Tensor& w, const Tensor& y, ConvMath math) {
-  if (kernels::sm75::turing()) return 0;
+  if (kernels::sm75::fp16_weights()) return 0;
   const Shape s = check("conv2d_down", x, w, y, 2);
   return math == ConvMath::kTf32 ? workspace_for<DownTf32>(s, x, w, y) : workspace_for<DownX3>(s, x, w, y);
 }
 
 void conv2d_down(const Tensor& x, const Tensor& w, const Tensor& bias, const Tensor& y, void* workspace,
                  std::size_t workspace_bytes, ConvMath math, cudaStream_t stream) {
-  if (kernels::sm75::turing()) {  // sm_7x: fp32 SIMT (kernels/sm75/vae_sm75.cu, also built for sm_70)
+  if (kernels::sm75::fp16_weights()) {
     check_operands("conv2d_down", check("conv2d_down", x, w, y, 2), x, w, bias, nullptr, y);
     kernels::sm75::vae_conv2d_down(x, w, bias, y, stream);
     return;

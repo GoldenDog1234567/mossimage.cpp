@@ -175,6 +175,20 @@ TEST(BackendProbe, Recommendation) {
   EXPECT_NE(ampere.reason.find("no kernel image for sm_86"), std::string::npos) << ampere.reason;
 }
 
+TEST(BackendProbe, PascalImagesAndCuda12Recommendation) {
+  const auto archs = mi::backend::parse_cuda_architectures("80-real,60-real,61-real");
+  for (int minor : {0, 1, 2}) {
+    EXPECT_EQ(supported(6, minor, 13000, 12080, archs), MOSSINFER_HAVE_SM60 != 0);
+    EXPECT_FALSE(supported(6, minor, 13000, 13000, archs));
+  }
+  EXPECT_FALSE(supported(7, 5, 13000, 12080, archs));
+  ProbeResult r;
+  r.driver_version = 13000;
+  r.devices = {device(6, 1), device(6, 2)};
+  mi::backend::recommend(r, archs);
+  EXPECT_EQ(r.recommended, MOSSINFER_HAVE_SM60 ? Flavour::kCuda12 : Flavour::kNone);
+}
+
 // A cu13 build on a CUDA 12 driver: the runtime lists no device, so probe() takes them from the driver API. They are
 // unsupported by this build, and the recommendation still names cu12, the flavour the driver runs.
 TEST(BackendProbe, OldDriverStillRecommendsItsFlavour) {

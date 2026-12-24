@@ -48,7 +48,8 @@ constexpr const char* kUsage =
     "                           [--host-ram-budget GiB] [--cache-dir <dir>] [--then-prompt <text>]...\n"
     "                           [--direct-io | --buffered-io] [--te-host-pin auto|on|off]\n"
     "                           [--dit-blocks op_by_op|fused|fused_graphs] [--dit <file>] [--te <file>] [--vae <file>]\n"
-    "                           --tier reference|high|turbo [--attention auto|exact|q8|q8_fp8|q8_fp16|...]\n"
+    "                           [--mini-encoder-projection <file>]\n"
+    "                           --tier reference|high|turbo [--attention auto|exact|q8_dp4a|q8|q8_fp8|q8_fp16|...]\n"
     "                           [--preview <preview.png> [--preview-every N]] [--lora <file> [--lora-scale S]]...\n"
     "                           [--lora-strict] [--distill <dir>] [--time-embedding <file>] [--quiet]\n"
     "                           [--init-image <png|jpg> [--strength X] [--mask <png|jpg>] [--resize crop|fit|stretch]]\n"
@@ -57,6 +58,8 @@ constexpr const char* kUsage =
     "                           [--control <file> [--control-scale S] [--control-image <kind>=<png|jpg>\n"
     "                            [--control-strength X] [--control-start X] [--control-end X]]...]\n"
     "                           [--reference <png|jpg>]... [--reference-max-edge N]\n"
+    "                           [--snapref <file> [--snapref-mode auto|character|style|multi]\n"
+    "                            [--snapref-strength X] [--snapref-fidelity X]]\n"
     "                           [--lora-placement default|merge|side_branch]\n"
     "`moss-infer check` takes the same options (-o optional): it checks them and plans the request as generate would,\n"
     "without loading weights or writing anything, and prints the verdict as JSON (exit 0 accepted, 1 refused).\n"
@@ -72,17 +75,18 @@ constexpr const char* kUsage =
     "--cache-dir;\n"
     "--te loads an INT8 ConvRot / W4A8 text encoder file, --vae a FLUX.2 VAE file (e.g. the full decoder); the tokenizer\n"
     "and configs always come from --model. --preview rewrites a latent preview PNG (no VAE) every N steps.\n"
-    "--tier (required): reference = the DiT's bf16 GEMMs, exact attention; high = the loaded DiT's GEMMs (INT8 or bf16)\n"
-    "+ 8-bit attention; turbo = an INT4 ConvRot or NVFP4 DiT (--dit) + 8-bit attention. A tier the loaded models cannot\n"
-    "run is refused with the reason. For everyday use: an INT8 --dit with --tier high.\n"
+    "--mini-encoder-projection uses --te as a Mini Encoder student and projects the selected taps to MOSS text features.\n"
+    "--tier (required): reference = bf16 weights and exact attention; high = INT8 or bf16 DiT (all-bf16 weights\n"
+    "require 8-bit attention for high); turbo = an INT4 ConvRot or NVFP4 DiT (--dit). For everyday use: an INT8\n"
+    "--dit with --tier high.\n"
     "The DiT is loaded with direct I/O (O_DIRECT / FILE_FLAG_NO_BUFFERING) where the file system supports it and its\n"
     "files are not already in the page cache, else buffered; from the page cache, with whichever mode this machine\n"
     "measured faster (the report's \"dit_load\" says which and why);\n"
     "--buffered-io forces buffered DiT loads, --direct-io direct I/O for every weight read (cold-cache behaviour).\n"
     "--te-host-pin (default auto) decides whether a text encoder kept in RAM may be pinned: auto where the machine has\n"
     "clearly the room, on whenever it fits, off never.\n"
-    "--attention overrides the tier's attention kernel (high, turbo: q8_fp8, or q8_fp16 on GPUs without FP8): exact\n"
-    "(FlashAttention-2) or an 8-bit variant q8_fp8 (= q8), q8_fp16, q8_fp8_f32acc, q8_fp16_f32acc (lossy).\n"
+    "--attention overrides the tier's attention kernel: exact, q8_fp8 (= q8), q8_fp16, q8_fp8_f32acc,\n"
+    "q8_fp16_f32acc or q8_dp4a (Pascal sm_61/62, high or turbo). All q8 modes are lossy; pre-Ampere defaults to exact.\n"
     "--init-image (PNG or JPEG, EXIF orientation applied) runs img2img: the image is brought to the output size with\n"
     "--resize (default crop: cover and center-crop; fit: fit inside, edge-filled bands; stretch) and the last\n"
     "--strength (default 0.75) of the schedule is sampled from it; strength 1 is txt2img, 0 returns the VAE round trip.\n"
@@ -115,6 +119,8 @@ constexpr const char* kUsage =
     "of 16; the adapter was trained at 256), each side rounded to 16, never upscaled, and VAE-encoded once; every\n"
     "row then attends to the reference tokens (at most 16384 in all). Not with --slg-scale > 0; --skip-layers (the\n"
     "edit workflow's 22) skips only the rows, not the references.\n"
+    "--snapref loads a SnapRef Moss TA adapter. It reads the --reference images using independent attention.\n"
+    "Strength 0 disables it; fidelity 1 (default) applies it only to the positive CFG row.\n"
     "--lora-placement sets where low-rank adapters on the DiT blocks go: side_branch (fast loads, instant strength\n"
     "changes, a per-step cost: ~5 % on bf16, ~12 % on INT8 for the edit adapter), merge (merged at load: no per-step\n"
     "cost; bf16 on the GPU, ~1 s; INT8 requantized on the host, tens of seconds; refused on INT4 / NVFP4) or default\n"
@@ -439,6 +445,7 @@ int generate_or_check(const std::vector<std::string>& args, bool check) {
         (f == "--control-strength" ? c.strength : f == "--control-start" ? c.start : c.end) = to_double(f, v);
       }
       else if (f == "--time-embedding") options.time_embedding_file = path_arg(v, f);
+      else if (f == "--mini-encoder-projection") options.mini_encoder_projection = path_arg(v, f);
       else if (f == "--distill") {
         moss_dit::DistillBundle b;
         try {
@@ -488,6 +495,10 @@ int generate_or_check(const std::vector<std::string>& args, bool check) {
       else if (f == "--quiet") quiet = true;
       else if (f == "--reference") reference_images.push_back(path_arg(v, f));
       else if (f == "--reference-max-edge") req.references.max_edge = to_int32(f, v);
+      else if (f == "--snapref") req.snapref.adapter = path_arg(v, f);
+      else if (f == "--snapref-mode") req.snapref.mode = v;
+      else if (f == "--snapref-strength") req.snapref.strength = static_cast<float>(to_double(f, v));
+      else if (f == "--snapref-fidelity") req.snapref.fidelity = static_cast<float>(to_double(f, v));
       else if (f == "--lora-placement") req.lora_placement = lora::parse_placement(v);
       else throw std::invalid_argument("unknown flag " + f);
     }
@@ -564,7 +575,7 @@ int generate_or_check(const std::vector<std::string>& args, bool check) {
       req.control.images[i].image = std::make_shared<const pipeline::Image>(pipeline::load_image(control_images[i], 3));
     }
     for (const fs::path& p : reference_images) {
-      req.references.images.push_back(std::make_shared<const pipeline::Image>(pipeline::load_image(p, 3)));
+      req.references.images.push_back(std::make_shared<const pipeline::Image>(pipeline::load_image(p, req.snapref.enabled() ? 4 : 3)));
     }
   } catch (const std::invalid_argument& e) {
     if (check) return check_refused(e.what(), quiet);  // the request's own refusals: the verdict, not a usage error
@@ -633,6 +644,10 @@ int generate_or_check(const std::vector<std::string>& args, bool check) {
                    r.references.count, static_cast<long long>(r.references.tokens),
                    static_cast<double>(r.references.cache_bytes) / (1 << 20), r.timings.reference_encode_s,
                    r.timings.reference_prefill_s, r.references.prefills, r.references.prefills == 1 ? "" : "es");
+      if (!r.references.snapref_bank.empty()) {
+        std::fprintf(stderr, "SnapRef %s: %.2f s setup, %d K/V cache hit(s)\n", r.references.snapref_bank.c_str(),
+                     r.timings.snapref_setup_s, r.references.cache_hits);
+      }
     }
     if (!r.control.adapter.empty() && !quiet) {
       std::fprintf(stderr, "control: %s (%d LoRA adapters: %d side branch, %d merged), %d image(s) encoded\n",

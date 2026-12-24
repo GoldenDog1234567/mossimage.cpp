@@ -62,13 +62,13 @@ __global__ void fill_normal_bf16(__nv_bfloat16* out, std::int64_t n, std::uint64
 // Exact-math reference: one block per (query row, head), blockDim == head_dim. Scores, softmax and the
 // P·V product all in fp32 (softmax sum in fp64), P never rounded to bf16. Contiguous [tokens, heads, d].
 __global__ void reference_attention(const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
-                                    float* out, const int* rows, const int* cu_seqlens, int batch, int heads,
-                                    int kv_heads, bool causal, float scale) {
-  extern __shared__ float smem[];
+                                    float* out, float* score_scratch, int max_seqlen, const int* rows,
+                                    const int* cu_seqlens, int batch, int heads, int kv_heads, bool causal, float scale) {
+  extern __shared__ float sq[];
   const int d = blockDim.x, t = threadIdx.x;
   const int row = rows[blockIdx.x], h = blockIdx.y, kvh = h / (heads / kv_heads);
-  float* sq = smem;          // [d]
-  float* scores = smem + d;  // [keys]
+  // Long sequences can exceed Pascal's 48 KiB shared memory limit.
+  float* scores = score_scratch + (static_cast<std::int64_t>(blockIdx.x) * heads + h) * max_seqlen;
   __shared__ float red[32];
   __shared__ double red_d[32];
 
@@ -171,12 +171,14 @@ struct Buffers {
 // fp32 reference output for the given query rows: [rows.size(), heads, dim].
 std::vector<float> reference_rows(const Problem& p, const Buffers& buf, const std::vector<int>& rows) {
   mi::DeviceBuffer d_rows(rows.size() * sizeof(int)), d_out(rows.size() * p.heads * p.dim * sizeof(float));
+  const int max_seqlen = p.max_seqlen();
+  mi::DeviceBuffer scores(rows.size() * p.heads * max_seqlen * sizeof(float));
   d_rows.upload(rows.data(), rows.size() * sizeof(int));
-  const int smem = (p.dim + p.max_seqlen()) * static_cast<int>(sizeof(float));
-  MI_CUDA_CHECK(cudaFuncSetAttribute(reference_attention, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-  reference_attention<<<dim3(static_cast<unsigned>(rows.size()), static_cast<unsigned>(p.heads)), p.dim, smem>>>(
+  reference_attention<<<dim3(static_cast<unsigned>(rows.size()), static_cast<unsigned>(p.heads)), p.dim,
+                        p.dim * sizeof(float)>>>(
       static_cast<const __nv_bfloat16*>(buf.q.get()), static_cast<const __nv_bfloat16*>(buf.k.get()),
       static_cast<const __nv_bfloat16*>(buf.v.get()), static_cast<float*>(d_out.get()),
+      static_cast<float*>(scores.get()), max_seqlen,
       static_cast<const int*>(d_rows.get()), static_cast<const int*>(buf.cu.get()), p.batch(), p.heads, p.kv_heads,
       p.causal, p.scale());
   MI_CUDA_CHECK_LAUNCH();
@@ -456,6 +458,81 @@ TEST(GpuAttention, EmptySequencesAndOversizedMaxSeqlenNonCausal) {
 }
 TEST(GpuAttention, EmptySequencesAndOversizedMaxSeqlenCausal) {
   check_empty_and_oversized(make_problem(8, 2, 256, true, {0, 100, 0, 37, 0}), 22);
+}
+
+void check_pascal_cross_attention(int length, int oversized) {
+  SCOPED_TRACE(::testing::Message() << "length " << length << ", max_seqlen " << oversized);
+  const Problem p = make_problem(4, 2, 128, false, {length, 7, 12});
+  Buffers b(p);
+  b.fill_random(p, 91);
+  const int offsets[] = {0, length - 7, length - 7, length + 9};
+  mi::DeviceBuffer cu_k(sizeof(offsets));
+  cu_k.upload(offsets, sizeof(offsets));
+  const auto cu = Tensor::view(cu_k.get(), DType::kI32, Device::kCUDA, {4});
+  const auto run = [&](int max_seqlen) {
+    mi::attention::flash_fwd(b.tq(p), b.tk(p).slice0(0, offsets[3]), b.tv(p).slice0(0, offsets[3]), b.tout(p),
+                             b.tcu(p), cu, max_seqlen, false, p.scale(), b.ws.get(), b.ws.size(), nullptr);
+  };
+  run(p.max_seqlen());
+  const auto expected = b.download_out(p);
+  std::vector<float> lse(p.total() * p.heads), actual(lse.size());
+  b.ws.download(lse.data(), b.ws.size());
+  MI_CUDA_CHECK(cudaMemset(b.out.get(), 0xff, b.out.size()));
+  MI_CUDA_CHECK(cudaMemset(b.ws.get(), 0xff, b.ws.size()));
+  run(oversized);
+  const auto out = b.download_out(p);
+  b.ws.download(actual.data(), b.ws.size());
+  EXPECT_EQ(out, expected);
+  EXPECT_EQ(0, std::memcmp(actual.data(), lse.data(), b.ws.size()));
+  for (int row = p.cu[1]; row < p.cu[2]; ++row) {
+    const auto first = out.begin() + row * p.heads * p.dim;
+    EXPECT_TRUE(std::all_of(first, first + p.heads * p.dim, [](auto v) { return v == 0; }));
+    for (int head = 0; head < p.heads; ++head) EXPECT_EQ(actual[head * p.total() + row], INFINITY);
+  }
+}
+
+TEST(GpuAttention, PascalCrossAttentionIndependentOfMaxSeqlen) {
+  if (compute_major() != 6) GTEST_SKIP() << "Pascal attention regression";
+  // Compare the warp, 32-query and 48-query tiles. Include a partial final tile,
+  // unequal Q/K lengths, and a query sequence with no reference keys.
+  check_pascal_cross_attention(16, 33);
+  check_pascal_cross_attention(16, 512);
+  check_pascal_cross_attention(97, 512);
+}
+
+TEST(GpuAttention, PascalCausalMaskAlignsUnequalSequences) {
+  if (compute_major() != 6) GTEST_SKIP() << "Pascal attention regression";
+  const Problem p = make_problem(2, 1, 256, true, {3, 1});
+  Buffers b(p);
+  // Two keys for the first sequence and none for the second. Zero Q/K give uniform weights over the visible keys.
+  const int offsets[] = {0, 2, 2};
+  mi::DeviceBuffer cu_k(sizeof(offsets));
+  cu_k.upload(offsets, sizeof(offsets));
+  MI_CUDA_CHECK(cudaMemset(b.q.get(), 0, b.q.size()));
+  MI_CUDA_CHECK(cudaMemset(b.k.get(), 0, b.k.size()));
+  std::vector<std::uint16_t> values(2 * p.dim, 0x4000);  // 2, then 4
+  std::fill(values.begin() + p.dim, values.end(), 0x4080);
+  b.v.upload(values.data(), values.size() * sizeof(values[0]));
+  const auto kv = [&](const mi::DeviceBuffer& buf) {
+    return Tensor::view(buf.get(), DType::kBF16, Device::kCUDA, {2, 1, p.dim});
+  };
+  const Tensor cu = Tensor::view(cu_k.get(), DType::kI32, Device::kCUDA, {3});
+  mi::attention::flash_fwd(b.tq(p), kv(b.k), kv(b.v), b.tout(p), b.tcu(p), cu, p.max_seqlen(), true, p.scale(),
+                           b.ws.get(), b.ws.size(), nullptr);
+  const auto out = b.download_out(p);
+  const std::uint16_t expected[] = {0, 0x4000, 0x4040, 0};  // masked, 2, average (3), masked
+  for (int row = 0; row < p.total(); ++row) {
+    const auto first = out.begin() + row * p.heads * p.dim;
+    EXPECT_TRUE(std::all_of(first, first + p.heads * p.dim, [&](auto got) { return got == expected[row]; })) << row;
+  }
+  float lse[8];
+  b.ws.download(lse, sizeof(lse));
+  for (int head = 0; head < p.heads; ++head) {
+    EXPECT_EQ(lse[head * 4], INFINITY);
+    EXPECT_EQ(lse[head * 4 + 1], 0.f);
+    EXPECT_NEAR(lse[head * 4 + 2], std::log(2.f), 1e-6f);
+    EXPECT_EQ(lse[head * 4 + 3], INFINITY);
+  }
 }
 
 // The opt-in contract check catches a max_seqlen below the longest sequence and a cu_seqlens that does
