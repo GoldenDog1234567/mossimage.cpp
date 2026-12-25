@@ -706,5 +706,75 @@ TEST(LoraKernels, DeviceMergeEqualsHostMerge) {
   }
 }
 
+// ConvRot256 is applied twice in the weight codec's order. Check the codes AND each scale, including a final
+// partial row tile, two stacked ranks and a strength change that must restore the original quantized weight.
+TEST(LoraKernels, DeviceInt8MergeEqualsHostRequantization) {
+  REQUIRE_GPU();
+  constexpr std::int64_t n = 193, k = 3072;
+  constexpr auto format = MergeFormat::kInt8ConvRot256;
+  const std::string module = "layers.0.proj.o";
+  const TargetModel model{{{module, n, k, false, 0, BlockGemm::kO}}, 1, k};
+  mi::testing::TempDir dir("lora_device_int8");
+  const auto adapter = [&](const char* file, std::int64_t rank, std::uint32_t seed) {
+    write_st(dir.path() / file, {{module + ".lora_A.weight", DType::kBF16, {rank, k}, randn(rank * k, seed, 0.05f)},
+                                 {module + ".lora_B.weight", DType::kF32, {n, rank}, randn(n * rank, seed + 1, 0.1f)}});
+  };
+  adapter("a.safetensors", 160, 11);
+  adapter("b.safetensors", 1, 13);
+  const LoraSpec specs[] = {{dir.path() / "a.safetensors", 0.7f}, {dir.path() / "b.safetensors", -0.3f}};
+  LoadOptions opt;
+  opt.int8_block_gemms = true;
+  opt.placement = Placement::kMerge;
+  LoraStack s(specs, model, opt);
+  std::vector<std::int8_t> base(n * k);
+  std::vector<float> scales(n);
+  ASSERT_TRUE(quant::quantize_convrot_rows(randn(n * k, 17).data(), n, k, 256, base.data(), scales.data()));
+  PristineWeights pristine;
+  pristine.keep_int8(module, base.data(), scales.data(), n, k, 256);
+  auto want = base;
+  auto want_scales = scales;
+  ASSERT_EQ(merge_requantize_int8(s, module, want.data(), want_scales.data(), n, k, 256), 2);
+  ASSERT_NE(want, base);
+  for (bool host : {false, true}) {
+    const auto lo = device_merge_min_scratch(s, module, host, format);
+    const auto hi = device_merge_full_scratch(s, module, host, format);
+    EXPECT_EQ(device_merge_chunk_rows(s, module, host, lo - 1, format), 0);
+    EXPECT_EQ(device_merge_chunk_rows(s, module, host, lo, format), 32);
+    EXPECT_EQ(device_merge_chunk_rows(s, module, host, hi, format), n);
+    for (const auto bytes : {lo, hi}) {
+      DeviceBuffer scratch(bytes);
+      // A single allocation for both tensors, in device memory or in a streamed block's pinned host memory.
+      std::int8_t* codes = nullptr;
+      const auto size = base.size() + scales.size() * sizeof(float);
+      MI_CUDA_CHECK(host ? cudaMallocHost(&codes, size) : cudaMalloc(&codes, size));
+      auto* rows = reinterpret_cast<float*>(codes + base.size());
+      MI_CUDA_CHECK(cudaMemcpy(codes, base.data(), base.size(), cudaMemcpyDefault));
+      MI_CUDA_CHECK(cudaMemcpy(rows, scales.data(), scales.size() * sizeof(float), cudaMemcpyDefault));
+      EXPECT_THROW(merge_int8_convrot256_device(s, module, codes, rows, n, k, host, scratch.get(), lo - 1, nullptr), LoraError);
+      EXPECT_EQ(merge_int8_convrot256_device(s, module, codes, rows, n, k, host, scratch.get(), bytes, nullptr), 2);
+      std::vector<std::int8_t> got(base.size());
+      std::vector<float> got_scales(scales.size());
+      MI_CUDA_CHECK(cudaMemcpy(got.data(), codes, got.size(), cudaMemcpyDefault));
+      MI_CUDA_CHECK(cudaMemcpy(got_scales.data(), rows, got_scales.size() * sizeof(float), cudaMemcpyDefault));
+      MI_CUDA_CHECK(host ? cudaFreeHost(codes) : cudaFree(codes));
+      EXPECT_EQ(got, want);
+      EXPECT_EQ(got_scales, want_scales);
+    }
+  }
+  s.set_strength(0, 0.0f);
+  s.set_strength(1, 0.0f);
+  pristine.restore_int8(module, want.data(), want_scales.data());
+  EXPECT_EQ(merge_int8_convrot256_device(s, module, want.data(), want_scales.data(), n, k, true, nullptr, 0, nullptr), 0);
+  EXPECT_EQ(want, base);
+  EXPECT_EQ(want_scales, scales);
+  // Non-finite results in an early chunk must still be reported after processing the tail.
+  s.set_strength(1, 1.0f);
+  want_scales.front() = 3.38e38f;
+  const auto bytes = device_merge_min_scratch(s, module, true, format);
+  DeviceBuffer scratch(bytes);
+  EXPECT_THROW(merge_int8_convrot256_device(s, module, want.data(), want_scales.data(), n, k, true, scratch.get(), bytes,
+                                           nullptr), LoraError);
+}
+
 }  // namespace
 }  // namespace mi::lora

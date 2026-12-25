@@ -1,4 +1,4 @@
-// Device merge of low-rank adapters into a bf16 weight (models/lora merge_bf16_device): the host merge's arithmetic
+// Device merge of low-rank adapters into a bf16 or INT8 ConvRot weight: the host merge's arithmetic
 // (models/lora merge_bf16, quant::lora_merge_row) on the GPU, so the merged bits are the same.
 #pragma once
 
@@ -22,5 +22,11 @@ namespace mi::kernels::lora {
 void merge_low_rank_bf16(__nv_bfloat16* w, std::int64_t ldw, std::int64_t n, std::int64_t k, const float* up,
                          std::int64_t ldu, const float* down, std::int64_t ldd, const int* bounds, const float* coef,
                          int adapters, int* bad, cudaStream_t stream);
+
+// Contiguous INT8 ConvRot256 q [n, k] and fp32 scales [n], in place. `work` is n*k floats. The two rotations
+// and requantization follow quant_codec.cpp; the low-rank sum above goes into fp32 without a bf16 rounding.
+void merge_low_rank_int8_convrot256(std::int8_t* q, float* scale, float* work, std::int64_t n, std::int64_t k,
+                                    const float* up, std::int64_t ldu, const float* down, const int* bounds,
+                                    const float* coef, int adapters, int* bad, cudaStream_t stream);
 
 }  // namespace mi::kernels::lora

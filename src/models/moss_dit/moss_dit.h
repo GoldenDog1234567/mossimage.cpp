@@ -525,6 +525,7 @@ class MossDit {
     T* w() const { return reinterpret_cast<T*>(const_cast<std::byte*>(hw_.data())); }
     std::uint16_t* bias() const { return hb_.empty() ? nullptr : reinterpret_cast<std::uint16_t*>(const_cast<std::byte*>(hb_.data())); }
     float* scale() const { return hs_.empty() ? nullptr : reinterpret_cast<float*>(const_cast<std::byte*>(hs_.data())); }
+    void keep_pristine(lora::PristineWeights& pristine, const std::string& module) const;
     // Writes the copy into the target: device targets uploaded and synchronized (visible to every stream on return),
     // host targets copied.
     void store() const;
@@ -536,8 +537,8 @@ class MossDit {
   // staging = merge(pristine copy of `module`) for `stack`'s strengths, from `pristine` (host math only).
   static void remerge_into(const lora::PristineWeights& pristine, const lora::LoraStack& stack, const std::string& module,
                            const MergeTarget& t, MergeStaging& staging);
-  // merge_bf16 of `module` into a bf16 target in place on the GPU (lora_merge_device.h, the same bits), with scratch
-  // from the arena's free stack (a pinned host target's row chunks staged through it). False, with the target
+  // Merge into a bf16 or INT8 ConvRot256 target on the GPU with the host merge's bits. Scratch comes from the
+  // idle GEMM workspace or the arena's free stack (host targets staged through it). False, with the target
   // untouched, when the module has adapters the device merge does not take or the arena lacks the scratch: the caller
   // then runs the host merge.
   bool merge_on_device(const lora::LoraStack& stack, const std::string& module, const MergeTarget& t);
