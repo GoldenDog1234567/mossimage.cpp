@@ -11,6 +11,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -186,17 +187,28 @@ std::size_t ring_slot_bytes(const EncoderOptions& o) {
   return runtime::align_up(o.chunk_bytes + weights::kDirectAlign, weights::kDirectAlign);
 }
 
-bool host_resident(const EncoderOptions& o) { return o.streaming && o.source != WeightSource::kFile; }
-bool uses_rings(const EncoderOptions& o) { return o.streaming && o.source != WeightSource::kHostPinned; }
+bool vram_resident(const EncoderOptions& o) { return o.source == WeightSource::kVramResident; }
+bool host_resident(const EncoderOptions& o) {
+  return o.streaming && (o.source == WeightSource::kHostPageable || o.source == WeightSource::kHostPinned);
+}
+bool uses_rings(const EncoderOptions& o) {
+  return o.streaming && (o.source == WeightSource::kFile || o.source == WeightSource::kHostPageable);
+}
 
 void check_options(const EncoderOptions& o) {
+  if (vram_resident(o)) {
+    if (o.reader_threads < 1 || o.ring_slots < 1 || o.chunk_bytes == 0) {
+      throw std::invalid_argument("qwen35_text: reader_threads, ring_slots and chunk_bytes must be positive");
+    }
+    return;
+  }
   if (!o.streaming) return;
   if (o.weight_buffers < 1 || o.reader_threads < 1 || o.ring_slots < 1 || o.chunk_bytes == 0) {
     throw std::invalid_argument("qwen35_text: weight_buffers, reader_threads, ring_slots and chunk_bytes must be positive");
   }
 }
 
-int device_buffers(const EncoderOptions& o) { return o.streaming ? o.weight_buffers : 1; }
+int device_buffers(const EncoderOptions& o) { return vram_resident(o) ? 0 : (o.streaming ? o.weight_buffers : 1); }
 
 // A slice of one tensor that one reader moves with one ring fill (or one pinned DMA).
 struct Chunk {
@@ -285,12 +297,15 @@ std::size_t aux_bytes(const QuantTextModel* qm) {
 
 bool quantized(const QuantTextModel* qm) { return qm != nullptr && qm->precision() != Precision::kBF16; }
 
-// encode()'s quantized-model scratch over t tokens, in its allocation order: the F32 parameters, the per-token INT8
-// activations (widest input: down_proj's 12288) and their scales, the W4A8 decode buffer and its flag.
-std::size_t quant_scratch_bytes(const QuantTextModel* qm, std::int64_t t) {
+// encode()'s quantized-model scratch over t tokens, in its allocation order: the F32 parameters (when not in
+// persistent VRAM), the per-token INT8 activations (widest input: down_proj's 12288) and their scales, the W4A8 decode
+// buffer and its flag.
+std::size_t quant_scratch_bytes(const QuantTextModel* qm, std::int64_t t, bool include_aux) {
   using runtime::align_up;
-  std::size_t total = aux_bytes(qm);
-  if (quantized(qm)) total += align_up(static_cast<std::size_t>(t * qm->shape().intermediate)) + align_up(static_cast<std::size_t>(t) * sizeof(float));
+  std::size_t total = include_aux ? aux_bytes(qm) : 0;
+  if (quantized(qm)) {
+    total += align_up(static_cast<std::size_t>(t * qm->shape().intermediate)) + align_up(static_cast<std::size_t>(t) * sizeof(float));
+  }
   if (qm != nullptr && qm->max_grouped_elems() > 0) {
     total += align_up(static_cast<std::size_t>(qm->max_grouped_elems())) + align_up(sizeof(unsigned));
   }
@@ -327,7 +342,12 @@ struct TextEncoder::Impl {
   std::vector<cudaEvent_t> compute_done;  // per device buffer
   cudaEvent_t buffers_free = nullptr;     // compute stream at the start of a call: earlier users of the buffers done
   std::vector<cudaEvent_t> timing;
-  std::vector<weights::HostGroup> host_layers;  // host-resident sources, once loaded
+  std::vector<weights::HostGroup> host_layers;    // host-resident sources, once loaded
+  std::vector<weights::TensorMap> vram_layers;    // kVramResident: all decoder layers in arena persistent memory
+  Tensor vram_final_norm;                         // kVramResident: final_norm.weight in arena persistent memory
+  MiniProjection::Weights vram_projection;        // kVramResident: optional student projection, expanded once
+  std::size_t vram_bytes = 0;                     // kVramResident: persistent bytes allocated in arena
+  std::uint64_t vram_weight_bytes = 0;            // kVramResident: raw tensor bytes uploaded
   kernels::Gemm gemm;
   std::vector<Layer> layers;
   const weights::WeightGroup* final_norm = nullptr;
@@ -592,13 +612,17 @@ struct TextEncoder::Impl {
   void alloc_quant_scratch(std::int64_t tokens);
   void release_quant_scratch();
   void check_decode();
+  void create_timing_events();
+  void upload_aux(std::vector<weights::TensorMap>& maps, std::byte* dst);
   void create_streaming_resources();
   void load_host(const std::atomic<bool>* cancel = nullptr);
+  double load_vram(const std::atomic<bool>* cancel = nullptr);
   std::vector<LayerPlan> plan_layers(const std::vector<void*>& bufs) const;
   void reader_loop(std::size_t r, const std::vector<LayerPlan>& plans, StreamSync& sync,
                    std::vector<std::uint64_t>& layer_bytes, std::uint64_t& chunks, const ReaderHook& hook);
   void run_layers_sync(const Batch& b, void* weight_buf, const Tensor& x, const Tensor& h, const Tensor& y,
                        const EncodeOptions& options);
+  void run_layers_vram(const Batch& b, const Tensor& x, const Tensor& h, const Tensor& y, const EncodeOptions& options);
   void run_layers_streaming(const std::vector<std::vector<std::int32_t>>& sequences, const Batch& b,
                             const std::vector<void*>& bufs, const Tensor& x, const Tensor& h, const Tensor& y,
                             const EncodeOptions& options);
@@ -618,6 +642,10 @@ TextEncoder::Impl::~Impl() {
   for (cudaEvent_t e : timing) cudaEventDestroy(e);
 }
 
+void TextEncoder::Impl::create_timing_events() {
+  for (int i = 0; i < kNumTimingEvents; ++i) MI_CUDA_CHECK(cudaEventCreate(&timing.emplace_back()));
+}
+
 void TextEncoder::Impl::create_streaming_resources() {
   rd.resize(static_cast<std::size_t>(opts.reader_threads));
   for (Reader& r : rd) {
@@ -634,7 +662,7 @@ void TextEncoder::Impl::create_streaming_resources() {
     MI_CUDA_CHECK(cudaEventCreateWithFlags(&compute_done.emplace_back(), cudaEventDisableTiming));
   }
   MI_CUDA_CHECK(cudaEventCreateWithFlags(&buffers_free, cudaEventDisableTiming));
-  for (int i = 0; i < kNumTimingEvents; ++i) MI_CUDA_CHECK(cudaEventCreate(&timing.emplace_back()));
+  create_timing_events();
 }
 
 // Reads every layer group into host memory, groups spread over the reader threads; `cancel` is checked between groups.
@@ -725,6 +753,8 @@ void TextEncoder::Impl::reader_loop(std::size_t r, const std::vector<LayerPlan>&
           MI_CUDA_CHECK(cudaMemcpyAsync(c.dst, c.host, c.size, cudaMemcpyHostToDevice, me.stream));
           pinned += c.size;
           break;
+        case WeightSource::kVramResident:
+          break;
       }
     }
     layer_bytes[static_cast<std::size_t>(k)] = me.ring ? me.ring->stats().bytes - before : pinned;
@@ -751,6 +781,138 @@ void convert_linears_f16(weights::TensorMap& w, cudaStream_t stream) {
   }
 }
 }  // namespace
+
+// The same bf16-rounded parameters are either persistent alongside the layers or scratch for this encode.
+void TextEncoder::Impl::upload_aux(std::vector<weights::TensorMap>& maps, std::byte* dst) {
+  constexpr std::string_view prefix = "language_model.layers.";
+  for (const auto& [name, v] : qm->bf16_tensors()) {
+    if (!name.starts_with(prefix)) fail("tensor " + name + " belongs to no layer");
+    int layer = -1;
+    const char* end = name.data() + name.size();
+    const auto r = std::from_chars(name.data() + prefix.size(), end, layer);
+    if (r.ec != std::errc() || r.ptr == end || *r.ptr != '.' || layer < 0 || layer >= shape.layers) {
+      fail("tensor " + name + " belongs to no layer");
+    }
+    const auto& dims = qm->bf16_shape(name);
+    const std::size_t bytes = v.size() * sizeof(std::uint16_t);
+    MI_CUDA_CHECK(cudaMemcpyAsync(dst, v.data(), bytes, cudaMemcpyHostToDevice, stream));
+    maps[static_cast<std::size_t>(layer)].emplace(
+        name, Tensor::view(dst, DType::kBF16, Device::kCUDA, dims.data(), static_cast<int>(dims.size())));
+    dst += runtime::align_up(bytes);
+  }
+}
+
+// Uploads every decoder layer, final_norm and any quantized F32 parameters into the arena's persistent region once,
+// using temporary multi-threaded pinned rings that are freed before returning.
+double TextEncoder::Impl::load_vram(const std::atomic<bool>* cancel) {
+  if (!vram_layers.empty()) return 0.0;
+  if (cancel != nullptr && cancel->load()) throw Cancelled();
+  const auto t0 = Clock::now();
+  const std::size_t before = arena.persistent_used();
+
+  std::vector<weights::TensorMap> loaded;
+  loaded.reserve(layers.size());
+  std::vector<Chunk> chunks;
+  std::vector<weights::UploadPiece> pieces;
+  std::uint64_t raw_bytes = 0;
+  const auto enqueue_group = [&](const weights::WeightGroup& g) {
+    const std::size_t gbytes = weights::group_device_bytes(g);
+    void* dst = arena.alloc_persistent(gbytes);
+    weights::TensorMap map = weights::plan_group_upload(g, dst, gbytes, pieces);
+    for (const weights::UploadPiece& piece : pieces) {
+      for (std::uint64_t rel = 0; rel < piece.tensor->nbytes; rel += opts.chunk_bytes) {
+        const auto n = static_cast<std::size_t>(std::min<std::uint64_t>(opts.chunk_bytes, piece.tensor->nbytes - rel));
+        chunks.push_back({piece.tensor, rel, n, piece.dst + rel, nullptr});
+      }
+    }
+    raw_bytes += g.total_bytes;
+    return map;
+  };
+  for (const Layer& layer : layers) loaded.push_back(enqueue_group(*layer.group));
+  weights::TensorMap norm_map = enqueue_group(*final_norm);
+
+  int device = 0;
+  MI_CUDA_CHECK(cudaGetDevice(&device));
+  const int nr = std::max(1, opts.reader_threads);
+  struct TempReader {
+    cudaStream_t s = nullptr;
+    std::unique_ptr<runtime::PinnedRing> ring;
+    ~TempReader() {
+      ring.reset();
+      if (s != nullptr) {
+        cudaStreamSynchronize(s);
+        cudaStreamDestroy(s);
+      }
+    }
+  };
+  std::vector<TempReader> tr(static_cast<std::size_t>(nr));
+  for (TempReader& r : tr) {
+    MI_CUDA_CHECK(cudaStreamCreateWithFlags(&r.s, cudaStreamNonBlocking));
+    r.ring = std::make_unique<runtime::PinnedRing>(r.s, static_cast<std::size_t>(opts.ring_slots), ring_slot_bytes(opts));
+  }
+  std::vector<std::exception_ptr> errors(static_cast<std::size_t>(nr));
+  {
+    std::vector<std::jthread> threads;
+    for (int r = 0; r < nr; ++r) {
+      threads.emplace_back([&, r] {
+        try {
+          MI_CUDA_CHECK(cudaSetDevice(device));
+          for (std::size_t i = static_cast<std::size_t>(r); i < chunks.size(); i += static_cast<std::size_t>(nr)) {
+            if (cancel != nullptr && cancel->load()) return;
+            const Chunk& c = chunks[i];
+            tr[static_cast<std::size_t>(r)].ring->copy_range(readers.get(c.tensor->file), c.tensor->offset + c.rel, c.size, c.dst);
+          }
+          tr[static_cast<std::size_t>(r)].ring->synchronize();
+        } catch (...) {
+          errors[static_cast<std::size_t>(r)] = std::current_exception();
+        }
+      });
+    }
+  }
+  tr.clear();  // temporary rings and copy streams freed before checking errors or converting
+  for (const auto& e : errors) {
+    if (e) std::rethrow_exception(e);
+  }
+  if (cancel != nullptr && cancel->load()) throw Cancelled();
+  try {
+    if (qm != nullptr && !qm->bf16_tensors().empty()) {
+      upload_aux(loaded, static_cast<std::byte*>(arena.alloc_persistent(aux_bytes(qm))));
+    }
+    if (qm != nullptr && qm->projection() != nullptr) {
+      vram_projection = qm->projection()->preload(arena, stream);
+      raw_bytes += qm->projection()->host_bytes();
+    }
+    for (auto& w : loaded) convert_linears_f16(w, stream);
+    MI_CUDA_CHECK(cudaStreamSynchronize(stream));
+  } catch (...) {
+    cudaStreamSynchronize(stream);
+    throw;
+  }
+  vram_layers = std::move(loaded);
+  vram_final_norm = norm_map.begin()->second;
+  vram_bytes = arena.persistent_used() - before;
+  vram_weight_bytes = raw_bytes;
+  return seconds_since(t0);
+}
+
+// kVramResident path: every layer is already resident in persistent VRAM (and converted to fp16 on pre-Ampere GPUs).
+void TextEncoder::Impl::run_layers_vram(const Batch& b, const Tensor& x, const Tensor& h, const Tensor& y,
+                                        const EncodeOptions& options) {
+  for (int k = 0; k < shape.layers; ++k) {
+    if (options.cancel != nullptr) {
+      if (k >= 2) MI_CUDA_CHECK(cudaEventSynchronize(timing[static_cast<std::size_t>(kEvLayerEnd + k - 2)]));
+      if (cancel_requested(options)) {
+        cudaStreamSynchronize(stream);
+        throw Cancelled();
+      }
+    }
+    MI_CUDA_CHECK(cudaEventRecord(timing[static_cast<std::size_t>(kEvLayerStart + k)], stream));
+    run_layer(layers[static_cast<std::size_t>(k)], vram_layers[static_cast<std::size_t>(k)], b, x, h, y);
+    if (k + 1 < shape.layers) capture(k + 1, x);
+    if (options.layer_hook) options.layer_hook(k, x, stream);
+    MI_CUDA_CHECK(cudaEventRecord(timing[static_cast<std::size_t>(kEvLayerEnd + k)], stream));
+  }
+}
 
 // P2 path: load layer k, run it, synchronize, move on.
 void TextEncoder::Impl::run_layers_sync(const Batch& b, void* weight_buf, const Tensor& x, const Tensor& h,
@@ -888,7 +1050,11 @@ TextEncoder::TextEncoder(const weights::ModelIndex& index, runtime::DeviceArena&
   }
   m.embed_rows = m.embed_map->data() + embed.offset;
   m.embed_end = embed.offset + embed.nbytes;
-  if (options.streaming) m.create_streaming_resources();
+  if (vram_resident(options)) {
+    m.create_timing_events();
+  } else if (options.streaming) {
+    m.create_streaming_resources();
+  }
 }
 
 TextEncoder::TextEncoder(const QuantTextModel& model, runtime::DeviceArena& arena, cudaStream_t stream,
@@ -898,32 +1064,19 @@ TextEncoder::TextEncoder(const QuantTextModel& model, runtime::DeviceArena& aren
   impl_->init_layers();
   const quant::QuantLinear& embed = model.embed_tokens();
   impl_->vocab = embed.n;
-  if (options.streaming) impl_->create_streaming_resources();
+  if (vram_resident(options)) {
+    impl_->create_timing_events();
+  } else if (options.streaming) {
+    impl_->create_streaming_resources();
+  }
 }
 
 // Allocation order and sizes as quant_scratch_bytes().
 void TextEncoder::Impl::alloc_quant_scratch(std::int64_t tokens) {
   if (qm == nullptr) return;
-  aux.assign(shape.layers, {});
-  if (!qm->bf16_tensors().empty()) {
-    auto* dst = static_cast<std::byte*>(arena.alloc_stack(aux_bytes(qm)));
-    const std::string prefix = "language_model.layers.";
-    for (const auto& [name, v] : qm->bf16_tensors()) {
-      const std::size_t bytes = v.size() * sizeof(std::uint16_t);
-      MI_CUDA_CHECK(cudaMemcpyAsync(dst, v.data(), bytes, cudaMemcpyHostToDevice, stream));
-      // "language_model.layers.<N>.<...>", as QuantTextModel routed it.
-      int layer = -1;
-      const char* digits = name.data() + prefix.size();
-      const auto r = std::from_chars(digits, name.data() + name.size(), layer);
-      if (!name.starts_with(prefix) || r.ec != std::errc() || r.ptr == digits || *r.ptr != '.' || layer < 0 ||
-          layer >= shape.layers) {
-        fail("tensor " + name + " belongs to no layer");
-      }
-      const auto& dims = qm->bf16_shape(name);
-      aux[static_cast<std::size_t>(layer)].emplace(name, Tensor::view(dst, DType::kBF16, Device::kCUDA, dims.data(),
-                                                                       static_cast<int>(dims.size())));
-      dst += runtime::align_up(bytes);
-    }
+  if (!vram_resident(opts) && !qm->bf16_tensors().empty()) {
+    aux.assign(shape.layers, {});
+    upload_aux(aux, static_cast<std::byte*>(arena.alloc_stack(aux_bytes(qm))));
   }
   if (quantized(qm)) {
     xq = static_cast<std::int8_t*>(arena.alloc_stack(static_cast<std::size_t>(tokens * shape.intermediate)));
@@ -1011,7 +1164,8 @@ std::size_t workspace_bytes_impl(const weights::ModelIndex& index, const QuantTe
     weight_bytes = std::max(weight_bytes, weights::group_device_bytes(*validate_layer(index, i, qm).group));
   }
   single_tensor(index, "final_norm");
-  const std::size_t norm_bytes = weights::group_device_bytes(*index.find_group(Component::kTextEncoder, "final_norm"));
+  const bool vram = vram_resident(options);
+  const std::size_t norm_bytes = vram ? 0 : weights::group_device_bytes(*index.find_group(Component::kTextEncoder, "final_norm"));
   const std::size_t layer_weights = static_cast<std::size_t>(device_buffers(options)) * align_up(weight_bytes) + align_up(norm_bytes);
   const auto rows = [&](std::int64_t cols, std::size_t elem) { return align_up(static_cast<std::size_t>(t * cols) * elem); };
   const std::size_t fixed = rows(kHidden, 2) +  // outputs
@@ -1019,7 +1173,7 @@ std::size_t workspace_bytes_impl(const weights::ModelIndex& index, const QuantTe
                             align_up((lengths.size() + 1) * sizeof(std::int32_t)) +
                             align_up(static_cast<std::size_t>(max_len * kernels::kQwenRopeDim) * 2) +
                             3 * rows(shape.hidden, 2) +  // x, h, y
-                            quant_scratch_bytes(qm, t);
+                            quant_scratch_bytes(qm, t, !vram);
   const auto attn_dim = shape.heads * kAttnHeadDim, kv_dim = shape.kv_heads * kAttnHeadDim;
   const std::size_t attn = 4 * rows(attn_dim, 2) + 2 * rows(kv_dim, 2) +
                            align_up(attention::flash_fwd_workspace_bytes(t, shape.heads));
@@ -1030,8 +1184,8 @@ std::size_t workspace_bytes_impl(const weights::ModelIndex& index, const QuantTe
   const std::size_t mlp = 2 * rows(shape.intermediate, 2);
   const auto* projection = qm != nullptr ? qm->projection() : nullptr;
   const auto layer_peak = layer_weights + std::max({attn, delta_net, mlp});
-  return fixed + (projection != nullptr ? projection->capture_bytes(t) : 0) +
-         std::max(layer_peak, projection != nullptr ? projection->finish_bytes(max_len) : 0);
+  return fixed + (projection != nullptr ? projection->capture_bytes(t, vram) : 0) +
+         std::max(layer_peak, projection != nullptr ? projection->finish_bytes(max_len, vram) : 0);
 }
 
 std::size_t host_bytes_impl(const weights::ModelIndex& index, const QuantTextModel* qm, const EncoderOptions& options) {
@@ -1047,7 +1201,28 @@ std::size_t host_bytes_impl(const weights::ModelIndex& index, const QuantTextMod
   return total;
 }
 
+std::size_t persistent_bytes_impl(const weights::ModelIndex& index, const QuantTextModel* qm) {
+  using runtime::align_up;
+  std::size_t total = 0;
+  for (int i = 0; i < model_shape(qm).layers; ++i) {
+    total += align_up(weights::group_device_bytes(*validate_layer(index, i, qm).group));
+  }
+  single_tensor(index, "final_norm");
+  total += align_up(weights::group_device_bytes(*index.find_group(Component::kTextEncoder, "final_norm")));
+  total += align_up(aux_bytes(qm));
+  if (qm != nullptr && qm->projection() != nullptr) total += qm->projection()->persistent_bytes();
+  return total;
+}
+
 }  // namespace
+
+std::size_t TextEncoder::persistent_bytes(const weights::ModelIndex& index) {
+  return persistent_bytes_impl(index, nullptr);
+}
+
+std::size_t TextEncoder::persistent_bytes(const QuantTextModel& model) {
+  return persistent_bytes_impl(model.index(), &model);
+}
 
 std::size_t TextEncoder::host_bytes(const weights::ModelIndex& index, const EncoderOptions& options) {
   return host_bytes_impl(index, nullptr, options);
@@ -1060,6 +1235,12 @@ std::size_t TextEncoder::host_bytes(const QuantTextModel& model, const EncoderOp
 void TextEncoder::preload_host(const std::atomic<bool>* cancel) {
   if (host_resident(impl_->opts)) impl_->load_host(cancel);
 }
+
+void TextEncoder::preload_vram(const std::atomic<bool>* cancel) {
+  if (vram_resident(impl_->opts)) impl_->load_vram(cancel);
+}
+
+std::size_t TextEncoder::vram_resident_bytes() const { return impl_->vram_bytes; }
 
 void TextEncoder::release_host() { impl_->host_layers.clear(); }
 
@@ -1123,11 +1304,16 @@ std::vector<Tensor> TextEncoder::encode(const std::vector<std::vector<std::int32
   m.stats = EncodeStats{};
   m.stats.tokens = b.tokens;
   m.stats.layer_bytes.assign(m.shape.layers, 0);
-  const bool streaming = m.opts.streaming;
+  const bool vram = vram_resident(m.opts);
+  const bool streaming = !vram && m.opts.streaming;
   if (host_resident(m.opts) && m.host_layers.empty()) {
     const auto t0 = Clock::now();
-    m.load_host();
+    m.load_host(options.cancel);
     m.stats.host_load_s = seconds_since(t0);
+  }
+  if (vram && m.vram_layers.empty()) {
+    m.stats.weight_load_s = m.load_vram(options.cancel);
+    m.stats.weight_bytes = m.vram_weight_bytes;
   }
 
   // Outputs first, so they survive the scratch rollback below. On failure nothing stays allocated.
@@ -1164,48 +1350,57 @@ std::vector<Tensor> TextEncoder::encode(const std::vector<std::vector<std::int32
     Tensor h = m.arena.alloc_tensor(DType::kBF16, {b.tokens, m.shape.hidden});
     Tensor y = m.arena.alloc_tensor(DType::kBF16, {b.tokens, m.shape.hidden});
     m.alloc_quant_scratch(b.tokens);
-    if (projection != nullptr) m.projection_work = projection->begin(m.arena, b.tokens, m.stream);
+    if (projection != nullptr) m.projection_work = projection->begin(m.arena, b.tokens, m.vram_projection, m.stream);
 
     Clock::time_point t0;
     {
-      // The projection reuses the decoder weight buffers after the last layer and final norm.
+      // A streamed projection reuses the decoder weight buffers after the last layer and final norm.
       runtime::StackScope layers(m.arena);
       std::vector<void*> weight_bufs;
       for (int i = 0; i < device_buffers(m.opts); ++i) weight_bufs.push_back(m.arena.alloc_stack(m.weight_bytes));
-      const std::size_t norm_bytes = weights::group_device_bytes(*m.final_norm);
-      void* norm_buf = m.arena.alloc_stack(norm_bytes);
-      t0 = Clock::now();
-      const weights::TensorMap fw = m.load(*m.final_norm, norm_buf, norm_bytes);
+      Tensor final_norm = m.vram_final_norm;
+      if (!vram) {
+        const std::size_t norm_bytes = weights::group_device_bytes(*m.final_norm);
+        void* norm_buf = m.arena.alloc_stack(norm_bytes);
+        t0 = Clock::now();
+        final_norm = m.load(*m.final_norm, norm_buf, norm_bytes).begin()->second;
+        if (!streaming) m.stats.weight_load_s += seconds_since(t0);
+      }
 
       if (streaming) {
         m.run_layers_streaming(sequences, b, weight_bufs, x, h, y, options);
       } else {
-        m.stats.weight_load_s += seconds_since(t0);
         t0 = Clock::now();
         m.gather_embeddings(sequences, x);
         m.inject_vision(b, x);
         m.stats.embed_s = seconds_since(t0);
-        m.run_layers_sync(b, weight_bufs.front(), x, h, y, options);
+        if (vram) {
+          m.run_layers_vram(b, x, h, y, options);
+        } else {
+          m.run_layers_sync(b, weight_bufs.front(), x, h, y, options);
+        }
       }
 
       t0 = Clock::now();
-      m.norm(b, x, fw.begin()->second, projection != nullptr ? h : out);
+      m.norm(b, x, final_norm, projection != nullptr ? h : out);
     }
     if (projection != nullptr) {
       m.capture(m.shape.layers, h);
       projection->finish(m.projection_work, b.cu, b.max_len, out, m.arena, m.gemm, m.gemm_ws, invalid_projection, m.stream);
     }
-    if (streaming) MI_CUDA_CHECK(cudaEventRecord(m.timing[Impl::kEvEnd], m.stream));
+    if (streaming || vram) MI_CUDA_CHECK(cudaEventRecord(m.timing[Impl::kEvEnd], m.stream));
     MI_CUDA_CHECK(cudaStreamSynchronize(m.stream));
     if (invalid_projection != 0) throw std::runtime_error("Mini Encoder projection produced a non-finite value");
-    if (streaming) {
+    if (streaming || vram) {
       // GPU timeline: compute = layer bodies + final norm; wait = gaps before each layer (weights not there yet);
       // loading = first read start to the last reader's last copy.
       const auto ev = [&](int i) { return m.timing[static_cast<std::size_t>(i)]; };
       double compute_ms = elapsed_ms(ev(Impl::kEvLayerEnd + m.shape.layers - 1), ev(Impl::kEvEnd)), wait_ms = 0, load_ms = 0;
       for (int k = 0; k < m.shape.layers; ++k) {
         compute_ms += elapsed_ms(ev(Impl::kEvLayerStart + k), ev(Impl::kEvLayerEnd + k));
-        wait_ms += elapsed_ms(ev(k == 0 ? Impl::kEvEmbedded : Impl::kEvLayerEnd + k - 1), ev(Impl::kEvLayerStart + k));
+        if (streaming) {
+          wait_ms += elapsed_ms(ev(k == 0 ? Impl::kEvEmbedded : Impl::kEvLayerEnd + k - 1), ev(Impl::kEvLayerStart + k));
+        }
       }
       for (const auto& r : m.rd) {
         // The compute stream only waited for the readers' copies, not for their later end records.
@@ -1214,7 +1409,7 @@ std::vector<Tensor> TextEncoder::encode(const std::vector<std::vector<std::int32
       }
       m.stats.compute_s = compute_ms / 1e3;
       m.stats.weight_wait_s = wait_ms / 1e3;
-      m.stats.weight_load_s = load_ms / 1e3;
+      if (streaming) m.stats.weight_load_s = load_ms / 1e3;
     } else {
       m.stats.compute_s += seconds_since(t0);
     }
@@ -1224,7 +1419,7 @@ std::vector<Tensor> TextEncoder::encode(const std::vector<std::vector<std::int32
     m.gemm_ws = nullptr;
     m.hooks = nullptr;
   } catch (...) {
-    if (projection != nullptr) cudaStreamSynchronize(m.stream);
+    if (projection != nullptr || vram) cudaStreamSynchronize(m.stream);
     m.hooks = nullptr;
     m.release_quant_scratch();
     m.gemm_ws = nullptr;

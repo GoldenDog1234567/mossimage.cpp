@@ -138,24 +138,44 @@ MiniProjection::MiniProjection(const std::filesystem::path& path, const weights:
   }
 }
 
-std::size_t MiniProjection::capture_bytes(std::int64_t tokens) const {
-  return runtime::align_up(params_.size() * sizeof(float)) + runtime::align_up(static_cast<std::size_t>(tokens * width_) * sizeof(float));
+std::size_t MiniProjection::persistent_bytes() const {
+  return runtime::align_up(params_.size() * sizeof(float)) +
+         runtime::align_up(static_cast<std::size_t>(width_) * kOutput * sizeof(float));
 }
 
-std::size_t MiniProjection::finish_bytes(std::int64_t max_length) const {
+std::size_t MiniProjection::capture_bytes(std::int64_t tokens, bool resident) const {
+  return (resident ? 0 : runtime::align_up(params_.size() * sizeof(float))) +
+         runtime::align_up(static_cast<std::size_t>(tokens * width_) * sizeof(float));
+}
+
+std::size_t MiniProjection::finish_bytes(std::int64_t max_length, bool resident) const {
   using runtime::align_up;
-  return align_up(static_cast<std::size_t>(width_) * kOutput * sizeof(float)) +
+  return (resident ? 0 : align_up(static_cast<std::size_t>(width_) * kOutput * sizeof(float))) +
          align_up(static_cast<std::size_t>(max_length * kOutput) * sizeof(float)) +
          std::max(align_up(sizeof(unsigned)),
-                  weight_type_ == weights::DType::kF32 ? 0 : align_up(kStagingElements * sizeof(std::uint16_t)));
+                  resident || weight_type_ == weights::DType::kF32 ? 0 : align_up(kStagingElements * sizeof(std::uint16_t)));
 }
 
 std::size_t MiniProjection::host_bytes() const { return weight_.size() + params_.size() * sizeof(float); }
 
-MiniProjection::Work MiniProjection::begin(runtime::DeviceArena& arena, std::int64_t tokens, cudaStream_t stream) const {
-  Work work{arena.alloc_tensor(DType::kF32, {tokens, width_}),
-            arena.alloc_tensor(DType::kF32, {static_cast<std::int64_t>(params_.size())})};
-  MI_CUDA_CHECK(cudaMemcpyAsync(work.params.data, params_.data(), work.params.nbytes(), cudaMemcpyHostToDevice, stream));
+MiniProjection::Weights MiniProjection::preload(runtime::DeviceArena& arena, cudaStream_t stream) const {
+  // This transient expansion buffer is released before encode() allocates its GEMM workspace.
+  static_assert(kStagingElements * sizeof(std::uint16_t) <= kernels::Gemm::kWorkspaceBytes);
+  Weights w{arena.alloc_persistent_tensor(DType::kF32, {static_cast<std::int64_t>(params_.size())}),
+            arena.alloc_persistent_tensor(DType::kF32, {width_, kOutput})};
+  MI_CUDA_CHECK(cudaMemcpyAsync(w.params.data, params_.data(), w.params.nbytes(), cudaMemcpyHostToDevice, stream));
+  upload_matrix(w.matrix, arena, stream);
+  return w;
+}
+
+MiniProjection::Work MiniProjection::begin(runtime::DeviceArena& arena, std::int64_t tokens, const Weights& resident,
+                                           cudaStream_t stream) const {
+  Work work{arena.alloc_tensor(DType::kF32, {tokens, width_}), resident};
+  if (work.weights.params.data == nullptr) {
+    Tensor& p = work.weights.params;
+    p = arena.alloc_tensor(DType::kF32, {static_cast<std::int64_t>(params_.size())});
+    MI_CUDA_CHECK(cudaMemcpyAsync(p.data, params_.data(), p.nbytes(), cudaMemcpyHostToDevice, stream));
+  }
   return work;
 }
 
@@ -164,17 +184,11 @@ void MiniProjection::capture(const Work& work, int state, const Tensor& hidden, 
   if (slot < 0) return;
   const auto n = hidden.numel();
   capture_tap<<<static_cast<unsigned>((n + kThreads - 1) / kThreads), kThreads, 0, stream>>>(
-      work.features.ptr<float>(), hidden.ptr<bf16>(), work.params.ptr<float>(), width_, hidden_, slot * hidden_, n);
+      work.features.ptr<float>(), hidden.ptr<bf16>(), work.weights.params.ptr<float>(), width_, hidden_, slot * hidden_, n);
   MI_CUDA_CHECK_LAUNCH();
 }
 
-void MiniProjection::finish(const Work& work, std::span<const std::int64_t> offsets, std::int64_t max_length,
-                            const Tensor& out, runtime::DeviceArena& arena,
-                            kernels::Gemm& gemm, void* workspace, unsigned& invalid_host, cudaStream_t stream) const {
-  const auto w = arena.alloc_tensor(DType::kF32, {width_, kOutput});
-  const bool has_sink = params_.size() > static_cast<std::size_t>(2 * width_ + 2 * kOutput);
-  const int skip = has_sink ? 1 : 0;
-  const auto projection = arena.alloc_tensor(DType::kF32, {max_length, kOutput});
+void MiniProjection::upload_matrix(const Tensor& w, runtime::DeviceArena& arena, cudaStream_t stream) const {
   if (weight_type_ == weights::DType::kF32) {
     MI_CUDA_CHECK(cudaMemcpyAsync(w.data, weight_.data(), w.nbytes(), cudaMemcpyHostToDevice, stream));
   } else {
@@ -190,6 +204,19 @@ void MiniProjection::finish(const Work& work, std::span<const std::int64_t> offs
       MI_CUDA_CHECK_LAUNCH();
     }
   }
+}
+
+void MiniProjection::finish(const Work& work, std::span<const std::int64_t> offsets, std::int64_t max_length,
+                            const Tensor& out, runtime::DeviceArena& arena,
+                            kernels::Gemm& gemm, void* workspace, unsigned& invalid_host, cudaStream_t stream) const {
+  const bool has_sink = params_.size() > static_cast<std::size_t>(2 * width_ + 2 * kOutput);
+  const int skip = has_sink ? 1 : 0;
+  const auto projection = arena.alloc_tensor(DType::kF32, {max_length, kOutput});
+  Tensor w = work.weights.matrix;
+  if (w.data == nullptr) {
+    w = arena.alloc_tensor(DType::kF32, {width_, kOutput});
+    upload_matrix(w, arena, stream);
+  }
   auto* invalid = static_cast<unsigned*>(arena.alloc_stack(sizeof(unsigned)));
   MI_CUDA_CHECK(cudaMemsetAsync(invalid, 0, sizeof(unsigned), stream));
   // Match a standalone encode's GEMM shape when another sequence in the batch hits the embedding cache.
@@ -203,7 +230,7 @@ void MiniProjection::finish(const Work& work, std::span<const std::int64_t> offs
     const auto dst = out.slice0(begin, end);
     const auto n = dst.numel();
     finish_projection<<<static_cast<unsigned>((n + kThreads - 1) / kThreads), kThreads, 0, stream>>>(
-        projection.ptr<float>(), work.params.ptr<float>() + 2 * width_, has_sink, dst.ptr<bf16>(), invalid, n);
+        projection.ptr<float>(), work.weights.params.ptr<float>() + 2 * width_, has_sink, dst.ptr<bf16>(), invalid, n);
     MI_CUDA_CHECK_LAUNCH();
   }
   MI_CUDA_CHECK(cudaMemcpyAsync(&invalid_host, invalid, sizeof(invalid_host), cudaMemcpyDeviceToHost, stream));

@@ -165,12 +165,14 @@ MOSSINFER_API const char* mi_last_error_message(void);
  * vision_start / vision_stop (the 464-byte mi_gen_params) limit them to a window of the steps. A build with
  * MI_CAP_VISION_REFERENCES but not this faded the images toward gray with vision_weight. */
 #define MI_CAP_VISION_GUIDANCE 0x400000u
-/* SnapRef Moss TA adapters (mi_gen_params.snapref_*): the adapter reads the reference images with its own attention. A
- * SnapRef request needs reference_images and cannot be combined with runtime LoRAs, Control or vision references. */
-#define MI_CAP_SNAPREF 0x800000u
+/* Near-lossless 2-level FP16 acceleration for bf16 DiT block GEMMs (mi_engine_params.bf16_fast, tier high). */
+#define MI_CAP_BF16_FAST 0x800000u
 /* mi_engine_params.mini_encoder_projection: a MOSS Image Mini Encoder student in text_encoder_file, projected to the
  * MOSS text features. */
 #define MI_CAP_MINI_ENCODER 0x1000000u
+/* SnapRef Moss TA adapters (mi_gen_params.snapref_*): the adapter reads the reference images with its own attention. A
+ * SnapRef request needs reference_images and cannot be combined with runtime LoRAs, Control or vision references. */
+#define MI_CAP_SNAPREF 0x2000000u
 
 /* Bit set of MI_CAP_* features this build implements. */
 MOSSINFER_API uint32_t mi_capabilities(void);
@@ -267,7 +269,7 @@ typedef enum mi_tier {
   /* Reserved since 2.0: mi_engine_create() refuses it with MI_ERR_INVALID_ARGUMENT (choose one of the tiers below). */
   MI_TIER_AUTO = 0,
   MI_TIER_REFERENCE = 1, /* the DiT's bf16 GEMMs, exact attention; refused for quantized DiT or text encoder files */
-  MI_TIER_HIGH = 2,      /* INT8 or bf16 DiT; all-bf16 weights need 8-bit attention for HIGH */
+  MI_TIER_HIGH = 2,      /* INT8 or bf16 DiT; all-bf16 weights need 8-bit attention or bf16_fast for HIGH */
   /* a 4-bit DiT (INT4 or NVFP4 file): its 4-bit GEMMs, attention as for HIGH; refused for any other DiT. NVFP4 runs on an
    * RTX 50 (compute capability 12.0) only; elsewhere the file is refused with MI_ERR_MODEL. */
   MI_TIER_TURBO = 3,
@@ -364,7 +366,10 @@ typedef struct mi_engine_params {
   size_t certificate_dirs_count;
   mi_direct_io dit_direct_io;      /* default MI_DIRECT_IO_AUTO; see mi_direct_io for its interplay with direct_io */
   mi_te_host_pin te_host_pin;      /* default MI_TE_HOST_PIN_AUTO */
-  /* Fields after the 160-byte layout (2.4, MI_CAP_MINI_ENCODER). */
+  /* Fields after the 160-byte layout (MI_CAP_BF16_FAST). */
+  int32_t bf16_fast;               /* 1: accelerate bf16 DiT block GEMMs with 2-level FP16 (tier high); default 0 */
+  int32_t _reserved3;              /* must be 0 */
+  /* Fields after the upstream 168-byte layout (MI_CAP_MINI_ENCODER). */
   /* A MOSS Image Mini Encoder linear projection (safetensors) for a student text encoder in text_encoder_file: the
    * student's declared taps are projected to the 4096-wide MOSS conditioning. NULL or "" = none (text_encoder_file must
    * then be a MOSS text encoder). The projection's identity joins the embedding cache key. */
@@ -372,8 +377,8 @@ typedef struct mi_engine_params {
 } mi_engine_params;
 
 /* Fills the first `struct_size` bytes of `params` with the defaults. struct_size is sizeof(mi_engine_params) of the
- * caller's header: 168 (2.4, with mini_encoder_projection), 160 (2.3), 136 (1.0.0), 120 (an earlier 0.2.0 header) or
- * 80 (0.1.0). */
+ * caller's header: 176 (with mini_encoder_projection), 168 (upstream 2.4), 160 (2.0-2.3), 136 (1.0.0),
+ * 120 (an earlier 0.2.0 header) or 80 (0.1.0). */
 MOSSINFER_API mi_status mi_engine_params_init(mi_engine_params* params, size_t struct_size);
 
 /* Creates an engine on `params->device_index`. Checks the parameters, the model path and that the component files exist

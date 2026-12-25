@@ -4,6 +4,7 @@
 # generate refuses while it reads its arguments (--strength without --init-image, a --params file that does not read,
 # an image that does not decode) and for a model folder that does not exist (no weights or GPU needed: each is
 # refused before or at the engine). A usage error (no --tier) stays exit status 2.
+cmake_minimum_required(VERSION 3.28)  # preserve the empty arguments field in the model-only case
 set(_base check --model /nonexistent/mossinfer-bundle --tier high --prompt "a red apple")
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/mossinfer-check-not-an-image.png" "not a PNG")
 set(_cases

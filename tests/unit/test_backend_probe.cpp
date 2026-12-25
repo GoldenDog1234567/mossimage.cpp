@@ -182,6 +182,10 @@ TEST(BackendProbe, PascalImagesAndCuda12Recommendation) {
     EXPECT_FALSE(supported(6, minor, 13000, 13000, archs));
   }
   EXPECT_FALSE(supported(7, 5, 13000, 12080, archs));
+  // Enabling Pascal alone does not enable the 7.x dispatchers, even when the build image list is unknown.
+  const auto native = mi::backend::parse_cuda_architectures("native");
+  EXPECT_EQ(supported(7, 0, 13000, 12080, native), MOSSINFER_HAVE_SM70 != 0);
+  EXPECT_EQ(supported(7, 5, 13000, 12080, native), MOSSINFER_HAVE_SM75 != 0);
   ProbeResult r;
   r.driver_version = 13000;
   r.devices = {device(6, 1), device(6, 2)};

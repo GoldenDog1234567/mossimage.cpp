@@ -16,6 +16,7 @@
 #include "kernels/sm75/sm75.h"
 #include "kernels/basic/elementwise.h"
 #include "kernels/basic/norm.h"
+#include "kernels/fp16_2lvl/fp16_2lvl.h"
 #include "kernels/fused/fused_gemm.h"
 #include "kernels/fused/qk_norm_rope.h"
 #include "kernels/lora/lora_gemm.h"
@@ -30,6 +31,7 @@ namespace {
 namespace kq = kernels::quant;
 namespace kq4 = kernels::quant4;
 namespace kn = kernels::nvfp4;
+namespace kf2 = kernels::fp16_2lvl;
 
 constexpr std::int64_t kD = 3072, kH = 24, kHd = 128, kF = 8192;
 static_assert(kFusedBigCols * 2 >= kF * 2 + kF, "the INT8 ffn_down input must fit next to the fused ffn output");
@@ -122,8 +124,27 @@ kn::Nvfp4Operands operands_nv(const kn::Nvfp4Act& x, const Nvfp4Linear& w, std::
   return op;
 }
 
+kf2::ActView act_f16(const void* x_f16, std::int64_t ldx, const float* x_scale, std::int64_t m, std::int64_t k) {
+  kf2::ActView a;
+  a.x_f16 = x_f16;
+  a.ldx = ldx;
+  a.x_scale = x_scale;
+  a.m = m;
+  a.k = k;
+  return a;
+}
+
+kf2::WeightView wt_f16(const Fp16TwoLevelLinear& w) {
+  kf2::WeightView v;
+  v.w_f16 = w.w.data;
+  v.w_scale = static_cast<const float*>(w.scale.data);
+  v.n = w.w.dim(0);
+  v.k = w.w.dim(1);
+  return v;
+}
+
 bool bf16_up_gate_runs_op_by_op(const BlockTensors& w, const FusedRoute& route, bool lora) {
-  return w.up_gate8.empty() && w.up_gate4.empty() && w.up_gate_nvfp4.empty() && !route.up_gate && !lora;
+  return w.up_gate8.empty() && w.up_gate4.empty() && w.up_gate_nvfp4.empty() && w.up_gate_f16.empty() && !route.up_gate && !lora;
 }
 
 }  // namespace
@@ -255,19 +276,20 @@ void run_block_quant(const BlockTensors& w, const QuantBlockBuffers& qa, const B
   // it reads it when ffn_down is NVFP4 without a side branch; otherwise the bf16 ffn is materialized after it, in the
   // op-by-op layout.
   const bool nv_up = !w.up_gate_nvfp4.empty();
+  const bool f16_up_lora = !w.up_gate_f16.empty() && s_up != nullptr;
   const bool nv_ffn_fused = nv_up && !w.down_nvfp4.empty() && s_down == nullptr;
-  const bool up_gate_op_by_op = bf16_up_gate_runs_op_by_op(w, route, s_up != nullptr);
+  const bool up_gate_op_by_op = bf16_up_gate_runs_op_by_op(w, route, s_up != nullptr) || f16_up_lora;
   // With a side branch on an NVFP4 ffn_up_gate its codes go after the [L, 2F] output, where the op-by-op layout keeps
   // the ffn (written only after the GEMM): the 3F columns too.
   const std::int64_t big_cols =
       up_gate_op_by_op ? kOpByOpBigCols
                        : std::max(kFusedBigCols, nvfp4_big_cols(nv_up, !nv_ffn_fused || s_up != nullptr));
-  // Columns of Δ this block needs: its widest NVFP4 site with a side branch.
+  // Columns of Δ this block needs: its widest NVFP4 or 2-level FP16 site with a side branch.
   std::int64_t delta_cols = 0;
-  if (s_qkv != nullptr && !w.qkv_nvfp4.empty()) delta_cols = std::max(delta_cols, 3 * kD);
-  if (s_o != nullptr && !w.o_nvfp4.empty()) delta_cols = std::max(delta_cols, kD);
-  if (s_up != nullptr && nv_up) delta_cols = std::max(delta_cols, 2 * kF);
-  if (s_down != nullptr && !w.down_nvfp4.empty()) delta_cols = std::max(delta_cols, kD);
+  if (s_qkv != nullptr && (!w.qkv_nvfp4.empty() || !w.qkv_f16.empty())) delta_cols = std::max(delta_cols, 3 * kD);
+  if (s_o != nullptr && (!w.o_nvfp4.empty() || !w.o_f16.empty())) delta_cols = std::max(delta_cols, kD);
+  if (s_up != nullptr && (nv_up || !w.up_gate_f16.empty())) delta_cols = std::max(delta_cols, 2 * kF);
+  if (s_down != nullptr && (!w.down_nvfp4.empty() || !w.down_f16.empty())) delta_cols = std::max(delta_cols, kD);
   if (w.nvfp4() && (qa.nvfp4_sf == nullptr || qa.nvfp4_sf_bytes < nvfp4_sf_bytes(l))) {
     throw std::invalid_argument("mi::moss_dit::run_block_quant: NVFP4 linears need the nvfp4_sf buffer (nvfp4_sf_bytes)");
   }
@@ -375,6 +397,17 @@ void run_block_quant(const BlockTensors& w, const QuantBlockBuffers& qa, const B
     kq4::rms_norm_modulate_convrot_quantize_int4(bf(x), kD, bf(w.norm1), bf(vec(a.mod, 1)), bf(vec(a.mod, 0)), u8(xq_qkv),
                                                  kD / 2, scale, m, static_cast<int>(kD), stream);
     kq4::int4_gemm(operands4(u8(xq_qkv), kD / 2, scale, w.qkv4, m), nullptr, bf_mut(qkv), 3 * kD, stream);
+  } else if (!w.qkv_f16.empty() && s_qkv != nullptr) {
+    kf2::rms_norm_modulate_fp16_2lvl(bf(x), kD, bf(w.norm1), bf(vec(a.mod, 1)), bf(vec(a.mod, 0)),
+                                     y.data, kD, scale, m, static_cast<int>(kD), stream, bf_mut(attn), kD);
+    const kn::Nvfp4Delta d = nv_delta(*s_qkv, attn, false);
+    kf2::gemm(act_f16(y.data, kD, scale, m, kD), wt_f16(w.qkv_f16), bf_mut(qkv), 3 * kD, stream);
+    kernels::residual_add(qkv, Tensor::view(const_cast<__nv_bfloat16*>(d.p), DType::kBF16, Device::kCUDA, {m, 3 * kD}),
+                          qkv, stream);
+  } else if (!w.qkv_f16.empty()) {
+    kf2::rms_norm_modulate_fp16_2lvl(bf(x), kD, bf(w.norm1), bf(vec(a.mod, 1)), bf(vec(a.mod, 0)),
+                                     y.data, kD, scale, m, static_cast<int>(kD), stream);
+    kf2::gemm(act_f16(y.data, kD, scale, m, kD), wt_f16(w.qkv_f16), bf_mut(qkv), 3 * kD, stream);
   } else if (!w.qkv8.empty() && s_qkv != nullptr) {
     // The fused norm + rotate + quantize also stores the bf16 norm output (the side branch's input) in y.
     kq::rms_norm_modulate_rotate_quantize(bf(x), kD, bf(w.norm1), bf(vec(a.mod, 1)), bf(vec(a.mod, 0)), xq_qkv, kD, scale,
@@ -400,14 +433,25 @@ void run_block_quant(const BlockTensors& w, const QuantBlockBuffers& qa, const B
         out.stride[0] = 3 * kD;
         return out;
       };
-      bool any_int8 = false, any_int4 = false, any_nvfp4 = false;
+      bool any_int8 = false, any_int4 = false, any_nvfp4 = false, any_f16 = false;
       for (int i = 0; i < 3; ++i) {
         any_int8 = any_int8 || !w.qkv8_part[i].empty();
         any_int4 = any_int4 || !w.qkv4_part[i].empty();
         any_nvfp4 = any_nvfp4 || !w.qkv_nvfp4_part[i].empty();
+        any_f16 = any_f16 || !w.qkv_f16_part[i].empty();
       }
       for (int i = 0; i < 3; ++i) {
-        if (w.qkv8_part[i].empty() && w.qkv4_part[i].empty() && w.qkv_nvfp4_part[i].empty()) linear(part(i), y, w.qkv_part[i]);
+        if (w.qkv8_part[i].empty() && w.qkv4_part[i].empty() && w.qkv_nvfp4_part[i].empty() && w.qkv_f16_part[i].empty()) {
+          linear(part(i), y, w.qkv_part[i]);
+        }
+      }
+      if (any_f16) {
+        kf2::scale_act_bf16_to_fp16(bf(y), kD, xq_qkv, kD, scale, m, static_cast<int>(kD), stream);
+        for (int i = 0; i < 3; ++i) {
+          if (!w.qkv_f16_part[i].empty()) {
+            kf2::gemm(act_f16(xq_qkv, kD, scale, m, kD), wt_f16(w.qkv_f16_part[i]), bf_mut(part(i)), 3 * kD, stream);
+          }
+        }
       }
       if (any_int8) {
         kq::rotate_quantize(bf(y), kD, xq_qkv, kD, scale, m, static_cast<int>(kD), stream);
@@ -487,6 +531,16 @@ void run_block_quant(const BlockTensors& w, const QuantBlockBuffers& qa, const B
       kq4::int4_gemm_gated_residual(operands4(u8(xq4), kD / 2, scale, w.o4, m), nullptr, bf(vec(a.mod, 2)), bf_mut(x), kD,
                                     stream);
     }
+  } else if (!w.o_f16.empty() && s_o != nullptr) {
+    const kn::Nvfp4Delta d = nv_delta(*s_o, attn, false);
+    kf2::scale_act_bf16_to_fp16(bf(attn), kD, y.data, kD, scale, m, static_cast<int>(kD), stream);
+    kf2::gemm(act_f16(y.data, kD, scale, m, kD), wt_f16(w.o_f16), bf_mut(attn), kD, stream);
+    kernels::residual_add(attn, Tensor::view(const_cast<__nv_bfloat16*>(d.p), DType::kBF16, Device::kCUDA, {m, kD}),
+                          attn, stream);
+    kernels::gated_residual(x, attn, vec(a.mod, 2), x, stream);
+  } else if (!w.o_f16.empty()) {
+    kf2::scale_act_bf16_to_fp16(bf(attn), kD, y.data, kD, scale, m, static_cast<int>(kD), stream);
+    kf2::gemm_gated_residual(act_f16(y.data, kD, scale, m, kD), wt_f16(w.o_f16), bf(vec(a.mod, 2)), bf_mut(x), kD, stream);
   } else if (!w.o8.empty()) {
     kl::LoraSlices lo;
     if (s_o != nullptr) lo = prepare(*s_o, attn);  // t from the bf16 input, before it is rotated
@@ -547,6 +601,22 @@ void run_block_quant(const BlockTensors& w, const QuantBlockBuffers& qa, const B
     kq4::rms_norm_modulate_convrot_quantize_int4(bf(x), kD, bf(w.norm2), bf(vec(a.mod, 4)), bf(vec(a.mod, 3)), u8(xq_y),
                                                  kD / 2, scale, m, static_cast<int>(kD), stream);
     kq4::int4_gemm_situ_glu(operands4(u8(xq_y), kD / 2, scale, w.up_gate4, m), bf_mut(ffn), kF, stream);
+  } else if (!w.up_gate_f16.empty() && s_up != nullptr) {
+    const Tensor up_gate = rows_of(a.big, 0, l, 2 * kF, run.t0, run.t1);
+    ffn = rows_of(a.big, l * 2 * kF, l, kF, run.t0, run.t1);
+    Tensor y_bf = Tensor::view(ffn.data, DType::kBF16, Device::kCUDA, {m, kD});
+    kf2::rms_norm_modulate_fp16_2lvl(bf(x), kD, bf(w.norm2), bf(vec(a.mod, 4)), bf(vec(a.mod, 3)),
+                                     y.data, kD, scale, m, static_cast<int>(kD), stream, bf_mut(y_bf), kD);
+    const kn::Nvfp4Delta d = nv_delta(*s_up, y_bf, true);
+    kf2::gemm(act_f16(y.data, kD, scale, m, kD), wt_f16(w.up_gate_f16), bf_mut(up_gate), 2 * kF, stream);
+    kernels::residual_add(up_gate, Tensor::view(const_cast<__nv_bfloat16*>(d.p), DType::kBF16, Device::kCUDA, {m, 2 * kF}),
+                          up_gate, stream);
+    kernels::situ_glu(up_gate, ffn, stream);
+  } else if (!w.up_gate_f16.empty()) {
+    ffn = rows_of(a.big, 0, l, kF, run.t0, run.t1);
+    kf2::rms_norm_modulate_fp16_2lvl(bf(x), kD, bf(w.norm2), bf(vec(a.mod, 4)), bf(vec(a.mod, 3)),
+                                     y.data, kD, scale, m, static_cast<int>(kD), stream);
+    kf2::gemm_situ_glu(act_f16(y.data, kD, scale, m, kD), wt_f16(w.up_gate_f16), bf_mut(ffn), kF, stream);
   } else if (!w.up_gate8.empty() && s_up != nullptr) {
     // The bf16 norm output stays in y: the quantized input goes to the attention output's columns (free now, and
     // after the [L, kF] ffn this GEMM writes).
@@ -606,6 +676,17 @@ void run_block_quant(const BlockTensors& w, const QuantBlockBuffers& qa, const B
       kq4::int4_gemm_gated_residual(operands4(u8(xq4), kF / 2, scale, w.down4, m), nullptr, bf(vec(a.mod, 5)), bf_mut(x),
                                     kD, stream);
     }
+  } else if (!w.down_f16.empty() && s_down != nullptr) {
+    const kn::Nvfp4Delta d = nv_delta(*s_down, ffn, false);
+    kf2::scale_act_bf16_to_fp16(bf(ffn), kF, ffn.data, kF, scale, m, static_cast<int>(kF), stream);
+    kf2::gemm(act_f16(ffn.data, kF, scale, m, kF), wt_f16(w.down_f16), bf_mut(y), kD, stream);
+    kernels::residual_add(y, Tensor::view(const_cast<__nv_bfloat16*>(d.p), DType::kBF16, Device::kCUDA, {m, kD}),
+                          y, stream);
+    kernels::gated_residual(x, y, vec(a.mod, 5), x, stream);
+  } else if (!w.down_f16.empty()) {
+    // In-place bf16 -> fp16 scaling of ffn [m, 8192] (both 2 B/elem, 0 extra stack memory).
+    kf2::scale_act_bf16_to_fp16(bf(ffn), kF, ffn.data, kF, scale, m, static_cast<int>(kF), stream);
+    kf2::gemm_gated_residual(act_f16(ffn.data, kF, scale, m, kF), wt_f16(w.down_f16), bf(vec(a.mod, 5)), bf_mut(x), kD, stream);
   } else if (!w.down8.empty()) {
     kl::LoraSlices ld;
     if (s_down != nullptr) ld = prepare(*s_down, ffn);
@@ -638,9 +719,9 @@ void run_snapref_block(const BlockTensors& w, const FusedBlockBuffers& a, const 
   const auto linear = [&](const Tensor& out, const Tensor& in, const Tensor& weight) {
     g.gemm->linear(out, in, weight, nullptr, g.workspace, g.workspace_bytes, stream);
   };
-  // Use the same packed INT4 or unpacked INT8 path as the base block.
+  // Use the base block's weight format, including its row scales when bf16_fast packed the dense weights.
   const auto project = [&](const Tensor& out, const Tensor& in, const Tensor& dense, const Int8Linear& w8,
-                           const Int4Linear& w4, bool situ = false) {
+                           const Int4Linear& w4, const Fp16TwoLevelLinear& w16, bool situ = false) {
     auto* codes = work.codes.ptr<std::int8_t>();
     float* scale = work.scales.ptr<float>();
     const auto rows = in.dim(0), k = in.dim(1);
@@ -665,6 +746,14 @@ void run_snapref_block(const BlockTensors& w, const FusedBlockBuffers& a, const 
         if (situ) kq4::int4_gemm_situ_glu(op, bf_mut(out), out.stride[0], stream);
         else kq4::int4_gemm(op, nullptr, bf_mut(out), out.stride[0], stream);
       }
+    } else if (!w16.empty()) {
+      // Keep the bf16 input for the adapter. Prefill has 2F delta columns, draw has D; its F-wide down
+      // projection has no adapter and can scale the FFN in place, just like run_block_quant.
+      void* scaled = refs != nullptr && k == kF ? in.data : work.delta.data;
+      kf2::scale_act_bf16_to_fp16(bf(in), in.stride[0], scaled, k, scale, rows, static_cast<int>(k), stream);
+      const auto act = act_f16(scaled, k, scale, rows, k);
+      if (situ) kf2::gemm_situ_glu(act, wt_f16(w16), bf_mut(out), out.stride[0], stream);
+      else kf2::gemm(act, wt_f16(w16), bf_mut(out), out.stride[0], stream);
     } else {
       linear(out, in, dense);
     }
@@ -685,9 +774,9 @@ void run_snapref_block(const BlockTensors& w, const FusedBlockBuffers& a, const 
 
   kernels::rms_norm_modulate_moss(x, w.norm1, vec(a.mod, 1), vec(a.mod, 0), y, stream);
   if (w.qkv_split) {
-    for (int i = 0; i < 3; ++i) project(part(i), y, w.qkv_part[i], w.qkv8_part[i], w.qkv4_part[i]);
+    for (int i = 0; i < 3; ++i) project(part(i), y, w.qkv_part[i], w.qkv8_part[i], w.qkv4_part[i], w.qkv_f16_part[i]);
   } else {
-    project(qkv, y, w.qkv, w.qkv8, w.qkv4);
+    project(qkv, y, w.qkv, w.qkv8, w.qkv4, w.qkv_f16);
   }
   Tensor draw_q;
   if (refs == nullptr) {
@@ -723,25 +812,25 @@ void run_snapref_block(const BlockTensors& w, const FusedBlockBuffers& a, const 
     snap_accumulate_read(attn.slice0(0, image_tokens), read, refs->lam.slice0(bi, bi + 1), refs->strength,
                          negative ? 1.0f - refs->fidelity : 1.0f, stream);
   }
-  project(y, attn, w.o, w.o8, w.o4);
+  project(y, attn, w.o, w.o8, w.o4, w.o_f16);
   if (refs == nullptr) add(y, y, attn, SnapSite::kO);
   else add(y.slice0(0, image_tokens), y.slice0(0, image_tokens), read, SnapSite::kO);
   kernels::gated_residual(x, y, vec(a.mod, 2), x, stream);
 
   kernels::rms_norm_modulate_moss(x, w.norm2, vec(a.mod, 4), vec(a.mod, 3), y, stream);
-  // Draw has no adapter on the FFN. The quantized SiTU epilogue writes just F columns, so it can reuse the
+  // Draw has no adapter on the FFN. The fused SiTU epilogue writes just F columns, so it can reuse the
   // attention buffer from its start. Prefill still needs both the full 2F projection and the activation.
-  const bool fused = refs != nullptr && (!w.up_gate8.empty() || !w.up_gate4.empty());
+  const bool fused = refs != nullptr && (!w.up_gate8.empty() || !w.up_gate4.empty() || !w.up_gate_f16.empty());
   const Tensor ffn = rows_of(a.big, fused ? 0 : 2 * kF * m, m, kF, 0, m);
   if (fused) {
-    project(ffn, y, w.up_gate, w.up_gate8, w.up_gate4, /*situ=*/true);
+    project(ffn, y, w.up_gate, w.up_gate8, w.up_gate4, w.up_gate_f16, /*situ=*/true);
   } else {
     const Tensor up = rows_of(a.big, 0, m, 2 * kF, 0, m);
-    project(up, y, w.up_gate, w.up_gate8, w.up_gate4);
+    project(up, y, w.up_gate, w.up_gate8, w.up_gate4, w.up_gate_f16);
     if (refs == nullptr) add(up, up, y, SnapSite::kUp);
     kernels::situ_glu(up, ffn, stream);
   }
-  project(y, ffn, w.down, w.down8, w.down4);
+  project(y, ffn, w.down, w.down8, w.down4, w.down_f16);
   if (refs == nullptr) add(y, y, ffn, SnapSite::kDown);
   kernels::gated_residual(x, y, vec(a.mod, 5), x, stream);
 }

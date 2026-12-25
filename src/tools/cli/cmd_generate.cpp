@@ -48,7 +48,7 @@ constexpr const char* kUsage =
     "                           [--host-ram-budget GiB] [--cache-dir <dir>] [--then-prompt <text>]...\n"
     "                           [--direct-io | --buffered-io] [--te-host-pin auto|on|off]\n"
     "                           [--dit-blocks op_by_op|fused|fused_graphs] [--dit <file>] [--te <file>] [--vae <file>]\n"
-    "                           [--mini-encoder-projection <file>]\n"
+    "                           [--mini-encoder-projection <file>] [--bf16-fast]\n"
     "                           --tier reference|high|turbo [--attention auto|exact|q8_dp4a|q8|q8_fp8|q8_fp16|...]\n"
     "                           [--preview <preview.png> [--preview-every N]] [--lora <file> [--lora-scale S]]...\n"
     "                           [--lora-strict] [--distill <dir>] [--time-embedding <file>] [--quiet]\n"
@@ -77,8 +77,8 @@ constexpr const char* kUsage =
     "and configs always come from --model. --preview rewrites a latent preview PNG (no VAE) every N steps.\n"
     "--mini-encoder-projection uses --te as a Mini Encoder student and projects the selected taps to MOSS text features.\n"
     "--tier (required): reference = bf16 weights and exact attention; high = INT8 or bf16 DiT (all-bf16 weights\n"
-    "require 8-bit attention for high); turbo = an INT4 ConvRot or NVFP4 DiT (--dit). For everyday use: an INT8\n"
-    "--dit with --tier high.\n"
+    "require 8-bit attention or --bf16-fast for high); turbo = an INT4 ConvRot or NVFP4 DiT (--dit). For everyday\n"
+    "use: an INT8 --dit with --tier high. --bf16-fast uses approximate 2-level FP16 GEMMs on sm_80+ GPUs.\n"
     "The DiT is loaded with direct I/O (O_DIRECT / FILE_FLAG_NO_BUFFERING) where the file system supports it and its\n"
     "files are not already in the page cache, else buffered; from the page cache, with whichever mode this machine\n"
     "measured faster (the report's \"dit_load\" says which and why);\n"
@@ -356,7 +356,8 @@ int generate_or_check(const std::vector<std::string>& args, bool check) {
   std::vector<std::pair<std::string, std::string>> flags;
   for (std::size_t i = 0; i < args.size(); ++i) {
     const std::string& a = args[i];
-    if (a == "--direct-io" || a == "--buffered-io" || a == "--quiet" || a == "--no-metadata" || a == "--lora-strict") {
+    if (a == "--direct-io" || a == "--buffered-io" || a == "--quiet" || a == "--no-metadata" || a == "--lora-strict" ||
+        a == "--bf16-fast") {
       flags.emplace_back(a, "");
       continue;
     }
@@ -481,6 +482,7 @@ int generate_or_check(const std::vector<std::string>& args, bool check) {
       else if (f == "--preview") preview_png = path_arg(v, f);
       else if (f == "--preview-every") preview_every = to_int32(f, v);
       else if (f == "--tier") options.tier = planner::parse_tier(v);
+      else if (f == "--bf16-fast") options.bf16_fast = true;
       else if (f == "--attention") options.attention = v == "auto" ? std::optional<planner::AttentionMode>() : planner::parse_attention(v);
       else if (f == "--init-image") init_image = path_arg(v, f);
       else if (f == "--strength") strength = to_double(f, v);

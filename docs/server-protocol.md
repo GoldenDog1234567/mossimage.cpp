@@ -91,7 +91,7 @@ Params (all optional):
                      "control": true, "accel": true, "preload": true, "release": true, "certificate_dirs": false,
                      "te_host_pin": true, "progress_fraction": true, "inspect": true, "references": true,
                      "check": true, "components": true, "vision_references": true, "vision_guidance": true,
-                     "snapref": true, "mini_encoder": true},
+                     "bf16_fast": true, "snapref": true, "mini_encoder": true},
     "values": {"mode": ["min_memory", "balanced", "max_speed"], "block_path": ["default", "op_by_op", "fused", "fused_graphs"],
                "tier": ["reference", "high", "turbo"], "attention": ["default", "exact", ...], ...,
                "sampler": ["euler", "ab2", ...], ..., "step_cache": ["off", "fbcache"],
@@ -136,6 +136,7 @@ The server's environment steers the search: `MOSSINFER_CUDA_LIBS` (`auto`: the b
 | `references` | `MI_CAP_REFERENCE_IMAGES` | true | `generate`'s and `preload`'s `references` |
 | `vision_references` | `MI_CAP_VISION_REFERENCES` | true | `generate`'s, `preload`'s and `check`'s `vision_references` |
 | `vision_guidance` | `MI_CAP_VISION_GUIDANCE` | true | `vision_references`' `weight` guides the sampling, and its `start` / `stop` |
+| `bf16_fast` | `MI_CAP_BF16_FAST` | true | `load`'s `bf16_fast` (requires sm_80+ at run time) |
 | `snapref` | `MI_CAP_SNAPREF` | true | `generate`'s, `preload`'s and `check`'s `snapref` (a SnapRef adapter reads `references`) |
 | `mini_encoder` | `MI_CAP_MINI_ENCODER` | true | `load`'s `mini_encoder_projection` |
 | `accel` | `MI_CAP_ACCEL` | true | `generate`'s `cfg_truncation`, `step_cache`, `step_cache_threshold` |
@@ -174,6 +175,7 @@ Creates the engine. A loaded engine is released first, because two engines would
 | `text_encoder_file` | string | `""` (the bundle's `text_encoder/`) | INT8 ConvRot or W4A8 text encoder; a Mini Encoder student with `mini_encoder_projection` |
 | `mini_encoder_projection` | string | `""` (none) | with a student `text_encoder_file`: its MOSS Image Mini Encoder linear projection (`mini_encoder`) |
 | `vae_file` | string | `""` (the bundle's `vae/`) | single FLUX.2 VAE file |
+| `bf16_fast` | bool | false | accelerate bf16 DiT block GEMMs with two-level FP16 (`high`, sm_80+); can change the image |
 | `attention` | string | `"default"` (pre-Ampere: `exact`; `high` and `turbo` on newer GPUs: `q8_fp8` or `q8_fp16`) | `"default"`, `"exact"`, `"q8_fp16"`, `"q8_fp16_f32acc"`, `"q8_fp8"`, `"q8_fp8_f32acc"`, `"q8_dp4a"` (lossy, Pascal sm_61/62 only, `high` or `turbo`) |
 | `lora_strict` | bool | false | unknown LoRA keys and lossy merges fail the generation (`model`) instead of being reported |
 | `time_embedding_file` | string | none | a step-embedder replacement (`time_embedding.safetensors`) applied to the loaded DiT |
@@ -335,7 +337,7 @@ The server is idle again by the time `done` is written, so the next `generate` c
 
 ### `preload`
 
-Loads what the engine keeps resident for a request, without generating (`mi_engine_preload()`, [c-api.md](c-api.md#preload-and-soft-unload)): the DiT (unless the plan parks it for the text encoder; `preload_note` then says so), the VAE, the request's LoRAs and control adapter, and a host-resident text encoder's copy. A `generate` of a request like it then starts sampling without a `dit_load` wait, with the same image bits.
+Loads models for a request without generating (`mi_engine_preload()`, [c-api.md](c-api.md#preload-and-soft-unload)): the DiT (unless the plan parks it for the text encoder; `preload_note` then says so), the VAE, the request's LoRAs and control adapter, and a host-resident text encoder's copy. A VRAM-resident text encoder loads on the first `generate` that needs uncached embeddings. A matching request reuses the preloaded DiT while it stays resident, with the same image bits.
 
 The params are `generate`'s without `output`, `preview_output`, `preview_every`, `save_metadata` and `include_prompts` (those are rejected as unknown). `prompt` is optional: an absent or blank prompt plans for a short one, and a long prompt sizes the workspaces for its length. The other params drive the plan: size, steps, CFG, `loras`, `control`, `references`, `snapref`, `init_image`, `hires`, the accelerators. They are validated as for `generate`, before the server's state. SnapRef's reference tokens count toward the plan; its reference encoding and attention bank are prepared during generation.
 

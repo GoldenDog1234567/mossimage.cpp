@@ -110,7 +110,7 @@ MI_LAYOUT(mi_probe_info, cublaslt_version, 592);
 MI_LAYOUT(mi_probe_info, _reserved1, 596);
 MI_LAYOUT(mi_probe_info, cublaslt_path, 600);
 MI_LAYOUT(mi_probe_info, cublaslt_error, 1112);
-static_assert(sizeof(mi_engine_params) == 168);
+static_assert(sizeof(mi_engine_params) == 176);
 MI_LAYOUT(mi_engine_params, struct_size, 0);
 MI_LAYOUT(mi_engine_params, model_path, 8);
 MI_LAYOUT(mi_engine_params, model_format, 16);
@@ -137,8 +137,10 @@ MI_LAYOUT(mi_engine_params, distill_dir, 128);  // the 1.0.0 layout ends here (1
 MI_LAYOUT(mi_engine_params, certificate_dirs, 136);
 MI_LAYOUT(mi_engine_params, certificate_dirs_count, 144);
 MI_LAYOUT(mi_engine_params, dit_direct_io, 152);
-MI_LAYOUT(mi_engine_params, te_host_pin, 156);  // the 2.0.0 layout ends here (160 bytes)
-MI_LAYOUT(mi_engine_params, mini_encoder_projection, 160);
+MI_LAYOUT(mi_engine_params, te_host_pin, 156);  // the 2.0-2.3 layout ends here (160 bytes)
+MI_LAYOUT(mi_engine_params, bf16_fast, 160);
+MI_LAYOUT(mi_engine_params, _reserved3, 164);  // upstream 2.4.0 ends here (168 bytes)
+MI_LAYOUT(mi_engine_params, mini_encoder_projection, 168);
 static_assert(sizeof(mi_progress) == 56);
 MI_LAYOUT(mi_progress, struct_size, 0);
 MI_LAYOUT(mi_progress, phase, 8);
@@ -516,6 +518,7 @@ static_assert(MI_LATENT_CHANNELS == mi::moss_dit::kLatentChannels && MI_TEXT_DIM
 constexpr std::size_t kEngineParamsSizes[] = {offsetof(mi_engine_params, dit_file),
                                                offsetof(mi_engine_params, time_embedding_file),
                                                offsetof(mi_engine_params, certificate_dirs),
+                                               offsetof(mi_engine_params, bf16_fast),
                                                offsetof(mi_engine_params, mini_encoder_projection),
                                                sizeof(mi_engine_params)};
 constexpr std::size_t kGenParamsSizes[] = {offsetof(mi_gen_params, scheduler), offsetof(mi_gen_params, init_image),
@@ -535,7 +538,8 @@ constexpr std::size_t kAccelInfoSizes[] = {offsetof(mi_accel_info, step_cache_th
 static_assert(kEngineParamsSizes[2] == 136 && kTimingsSizes[1] == 128 && kMemoryStatsSizes[0] == 56 &&
                   kAccelInfoSizes[0] == 24,
               "the earlier layouts");
-static_assert(kEngineParamsSizes[3] == 160 && kGenParamsSizes[6] == 464 && kGenParamsSizes[7] == 496,
+static_assert(kEngineParamsSizes[3] == 160 && kEngineParamsSizes[4] == 168 && kGenParamsSizes[6] == 464 &&
+                  kGenParamsSizes[7] == 496,
               "the 2.3.0 layouts and the 2.4.0 additions");
 static_assert(kEngineParamsSizes[0] == 80 && kGenParamsSizes[0] == 168 && kTimingsSizes[0] == 104, "the 0.1.0 layouts");
 static_assert(kProbeInfoSizes[0] == 576, "the 0.2.0 mi_probe_info");
@@ -640,6 +644,7 @@ void check_reserved(const mi_engine_params& p) {
   check_reserved(p._reserved0, "mi_engine_params._reserved0");
   check_reserved(p._reserved1, "mi_engine_params._reserved1");
   check_reserved(p._reserved2, "mi_engine_params._reserved2");
+  check_reserved(p._reserved3, "mi_engine_params._reserved3");
 }
 
 void check_reserved(const mi_gen_params& p) {
@@ -904,7 +909,7 @@ uint32_t mi_capabilities(void) {
          MI_CAP_DISTILL | MI_CAP_SYSTEM_CUDA | MI_CAP_CONTROL | MI_CAP_ACCEL | MI_CAP_PRELOAD | MI_CAP_RELEASE |
          MI_CAP_TE_HOST_PIN | MI_CAP_PROGRESS_FRACTION | MI_CAP_INSPECT |
          MI_CAP_COMPONENTS | MI_CAP_REFERENCE_IMAGES | MI_CAP_CHECK | MI_CAP_VISION_REFERENCES |
-         MI_CAP_VISION_GUIDANCE | MI_CAP_SNAPREF | MI_CAP_MINI_ENCODER;  // MI_CAP_CERTIFICATE_DIRS: reserved since 2.0
+         MI_CAP_VISION_GUIDANCE | MI_CAP_BF16_FAST | MI_CAP_MINI_ENCODER | MI_CAP_SNAPREF;
 }
 
 mi_status mi_probe(mi_probe_info* info) {
