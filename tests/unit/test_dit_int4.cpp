@@ -370,6 +370,39 @@ TEST(DitInt4Kernels, SnapRefWorkspace) {
   EXPECT_EQ(md::SnapRef::cache_bytes(tokens, true), kv + tokens * kDim * sizeof(std::uint16_t));
 }
 
+// SnapRef prefill adds its adapter before SiTU, so the ordinary LoRA has to address the original
+// [hidden | gate] rows too. Exercise the real upload permutation and the plan-only sizing together.
+TEST(DitInt4Kernels, SnapRefLoraPrefill) {
+  mi::testing::TempDir dir("snapref_lora");
+  constexpr std::int64_t rank = 8, n = 2 * md::kFfnDim;
+  const auto up = tl::randn(n * rank, 23);
+  const auto dt = mi::weights::DType::kBF16;
+  const std::string name = "diffusion_model.layers.0.proj.ffn_up_gate";
+  const mi::lora::LoraSpec spec{dir.path() / "up.safetensors", 0.75f};
+  tl::write_st(spec.path, {{name + ".lora_down.weight", dt, {rank, kDim}, tl::randn(rank * kDim, 17)},
+                           {name + ".lora_up.weight", dt, {n, rank}, up}});
+  mi::lora::LoraStack stack(std::span<const mi::lora::LoraSpec>(&spec, 1), mi::lora::moss_dit_targets());
+  const mi::lora::SideBranches layout(stack, mi::lora::SideBranches::LayoutOnly{}), loaded(stack);
+  const auto config = [](const auto& branches) {
+    return md::MossDit::compute_config(nullptr, md::AttentionMode::kExact, md::Int4Route::kAuto, &branches);
+  };
+  const auto planned = config(layout);
+  ASSERT_EQ(planned, config(loaded));
+  const auto* site = loaded.site(0, mi::lora::Site::kUpGate);
+  ASSERT_NE(site, nullptr);
+  ASSERT_EQ(site->slices.size(), 1u);
+  const auto& b = site->slices.front().b;
+  const auto bytes = [](const auto& c) {
+    return md::MossDit::prefill_workspace_bytes(64, md::BlockPath::kOpByOp, c, nullptr, 1);
+  };
+  // At 64 tokens the down GEMM scratch alone is far too small to hold the restored B.
+  ASSERT_GE(bytes(planned), bytes(md::ComputeConfig{}) + b.nbytes());
+  mi::DeviceBuffer scratch(b.nbytes());
+  const auto natural = mi::lora::natural_up_gate_b(b, scratch.get(), scratch.size(), nullptr);
+  EXPECT_EQ(download<std::uint16_t>(natural), tl::to_bf16(up));
+  EXPECT_THROW(mi::lora::natural_up_gate_b(b, scratch.get(), scratch.size() - 1, nullptr), std::invalid_argument);
+}
+
 // ---- Block level ---------------------------------------------------------------------------------------------
 
 class DitInt4Block : public ::testing::Test {

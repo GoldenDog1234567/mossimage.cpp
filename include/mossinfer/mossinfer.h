@@ -171,7 +171,8 @@ MOSSINFER_API const char* mi_last_error_message(void);
  * MOSS text features. */
 #define MI_CAP_MINI_ENCODER 0x1000000u
 /* SnapRef Moss TA adapters (mi_gen_params.snapref_*): the adapter reads the reference images with its own attention. A
- * SnapRef request needs reference_images and cannot be combined with runtime LoRAs, Control or vision references. */
+ * SnapRef request needs reference_images and supports runtime LoRAs, except edit adapters. Control and vision
+ * references are incompatible with SnapRef. */
 #define MI_CAP_SNAPREF 0x2000000u
 
 /* Bit set of MI_CAP_* features this build implements. */

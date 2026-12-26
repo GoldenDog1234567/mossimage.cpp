@@ -390,9 +390,14 @@ ComputeConfig MossDit::compute_config(const quant::QuantIndex* quant, AttentionM
   if (lora != nullptr && lora->any_active()) {
     c.quantized = true;  // the side branches run on the quantized block path
     c.lora_rank = lora->max_rank();
-    for (int b = 0; (quant != nullptr || f16) && b < kLayers; ++b) {
+    for (int b = 0; b < kLayers; ++b) {
+      const auto* up = lora->site(b, lora::Site::kUpGate);
+      if (quant == nullptr && !f16) {
+        if (up) c.lora_up_rank = std::max(c.lora_up_rank, up->rank);
+        continue;
+      }
       const std::string p = "layers." + std::to_string(b) + ".proj.";
-      const bool up = lora->site(b, lora::Site::kUpGate) != nullptr, down = lora->site(b, lora::Site::kDown) != nullptr;
+      const bool down = lora->site(b, lora::Site::kDown) != nullptr;
       const auto uses_delta = [&](const char* module) {
         const std::string mod = p + module;
         return (quant != nullptr && is_nvfp4(quant, mod)) || (f16 && is_bf16_linear(mod));
@@ -404,6 +409,7 @@ ComputeConfig MossDit::compute_config(const quant::QuantIndex* quant, AttentionM
       widen(lora::Site::kO, "o", kDim);
       widen(lora::Site::kUpGate, "ffn_up_gate", 2 * kFfnDim);
       widen(lora::Site::kDown, "ffn_down", kDim);
+      if (up && !uses_delta("ffn_up_gate")) c.lora_up_rank = std::max(c.lora_up_rank, up->rank);
       if ((up || down) && quant != nullptr && is_nvfp4(quant, p + "ffn_up_gate")) c.nvfp4_lora_ffn = true;
       if (up && f16 && is_bf16_linear(p + "ffn_up_gate")) c.nvfp4_lora_ffn = true;
     }
@@ -1240,11 +1246,14 @@ std::int64_t nvfp4_cols(const ComputeConfig& config) {
                         config.nvfp4_ffn || config.nvfp4_lora_ffn);
 }
 
-// SnapRef draw fuses SiTU on INT8/INT4 up projections even on the op-by-op path. A dense up projection
-// still materializes both 2F and F. Prefill always needs those columns for the adapter's up projection.
+// SnapRef draw fuses SiTU on INT8/INT4 up projections even on the op-by-op path. A plain dense projection
+// or a 2-level FP16 projection with LoRA needs both 2F and F. Prefill always needs those columns.
 std::int64_t forward_big_cols(std::int64_t hw, std::span<const std::int64_t> lengths, BlockPath path,
                               const ComputeConfig& config, const FusedRouteSnapshot& route, bool snap) {
-  if (snap) return config.quantized && !config.bf16_up_gate && !config.nvfp4_up_gate ? kFusedBigCols : kBigCols;
+  if (snap) {
+    const bool fused = config.quantized && !config.bf16_up_gate && !config.nvfp4_up_gate && !config.nvfp4_lora_ffn;
+    return fused ? kFusedBigCols : kBigCols;
+  }
   if (config.quantized) return quant_big_cols(hw, lengths, config.bf16_up_gate, route, nvfp4_cols(config));
   return big_cols(path, hw, lengths, route);
 }
@@ -1260,7 +1269,7 @@ std::size_t forward_q8_bytes(std::int64_t hw, std::span<const std::int64_t> leng
 // scales, the 8-bit attention workspace of q8_bytes, the LoRA t buffers (for `side_branches`), the INT4 unpack buffer
 // and the NVFP4 scales and Δ.
 QuantBlockBuffers quant_buffers(StackPlan& plan, const ComputeConfig& config, std::int64_t total, std::size_t q8_bytes,
-                                const lora::SideBranches* side_branches = nullptr) {
+                                const lora::SideBranches* side_branches = nullptr, bool snap_prefill = false) {
   QuantBlockBuffers qa;
   qa.scale = plan.tensor(DType::kF32, {total});
   qa.attn_workspace_bytes = q8_bytes;
@@ -1269,6 +1278,11 @@ QuantBlockBuffers quant_buffers(StackPlan& plan, const ComputeConfig& config, st
     qa.lora = side_branches;
     qa.lora_t = plan.tensor(DType::kBF16, {total, config.lora_rank});
     qa.lora_workspace_bytes = lora::t_workspace_bytes(total, config.lora_rank);
+    if (snap_prefill) {
+      // Once t is rounded to bf16, the same stream can reuse t32 for the natural-order up_gate B.
+      const auto b_bytes = static_cast<std::size_t>(2 * kFfnDim * config.lora_up_rank) * sizeof(std::uint16_t);
+      qa.lora_workspace_bytes = std::max(qa.lora_workspace_bytes, b_bytes);
+    }
     qa.lora_workspace = plan.bytes(qa.lora_workspace_bytes);
   }
   qa.int4_via_int8 = config.int4_via_int8;
@@ -1326,7 +1340,8 @@ std::size_t MossDit::prefill_workspace_bytes(std::int64_t ref_tokens, BlockPath 
               snap_images > 0 ? kBigCols : config.quantized ? quant_big_cols(ref_tokens, none, config.bf16_up_gate, route, nvfp4_cols(config))
                                : big_cols(path, ref_tokens, none, route));
   if (config.quantized) {
-    quant_buffers(plan, config, ref_tokens, snap_images > 0 ? 0 : q8_attention_workspace_bytes(ref_tokens, none, config.attention));
+    quant_buffers(plan, config, ref_tokens, snap_images > 0 ? 0 : q8_attention_workspace_bytes(ref_tokens, none, config.attention),
+                  nullptr, snap_images > 0);
   }
   TimeScratch{plan};
   return plan.total();
@@ -1782,7 +1797,8 @@ void MossDit::prefill_references(std::span<const Tensor> latents, const RefKv& o
   QuantBlockBuffers qa;
   if (quantized) {
     // SnapRef prefill always runs exact attention, independently of the draw mode.
-    qa = quant_buffers(plan, config_, total, snap != nullptr ? 0 : q8_attention_workspace_bytes(total, none, config_.attention), lora_);
+    qa = quant_buffers(plan, config_, total, snap != nullptr ? 0 : q8_attention_workspace_bytes(total, none, config_.attention),
+                       lora_, snap != nullptr);
   }
   std::optional<SnapWork> snap_work;
   void* snap_read = nullptr;

@@ -1934,12 +1934,21 @@ TEST(CApi, SnapRefAndMiniEncoder) {
   EXPECT_NE(refused("no references", [](mi_gen_params& g) { g.reference_images_count = 0; })
                 .find("SnapRef needs at least one reference image"),
             std::string::npos);
-  const mi_lora lora = {adapter.c_str(), 1.0};
-  EXPECT_NE(refused("LoRA", [&](mi_gen_params& g) {
-              g.loras = &lora;
-              g.loras_count = 1;
-            }).find("SnapRef cannot be combined with runtime LoRAs"),
-            std::string::npos);
+  const mi_lora lora = {projection.c_str(), 0.75};
+  mi_gen_params combined = p;
+  combined.loras = &lora;
+  combined.loras_count = 1;
+  combined.lora_placement = MI_LORA_PLACEMENT_SIDE_BRANCH;
+  ASSERT_EQ(mi_gen_params_validate(&combined), MI_OK) << last_error();
+  const auto stacked = mi::api::to_request(combined);
+  ASSERT_TRUE(stacked.snapref.enabled());
+  ASSERT_EQ(stacked.loras.size(), 1u);
+  EXPECT_EQ(mi::util::path_utf8(stacked.loras.front().path), projection);
+  EXPECT_EQ(stacked.loras.front().strength, 0.75f);
+  EXPECT_EQ(stacked.lora_placement, mi::lora::Placement::kSideBranch);
+  combined.control_adapter = adapter.c_str();
+  EXPECT_EQ(mi_gen_params_validate(&combined), MI_ERR_INVALID_ARGUMENT);
+  EXPECT_NE(last_error().find("SnapRef cannot be combined with Control"), std::string::npos) << last_error();
   EXPECT_NE(refused("SLG", [](mi_gen_params& g) { g.slg_scale = 2.0; }).find("do not work with an SLG row"),
             std::string::npos);
   mi_gen_params gone = p;

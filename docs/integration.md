@@ -70,7 +70,7 @@ moss-infer generate --model /models/MOSS-Image --tier turbo --dit /models/moss-i
   --reference subject.png --reference-max-edge 256 --prompt "A portrait in natural daylight" -o portrait.png
 ```
 
-SnapRef runs with BF16, INT8 and INT4 DiTs. It cannot be combined with edit adapters, runtime LoRAs, Control, vision references, a replacement time embedding or a separate SLG row. The negative-row `--skip-layers` setting remains available.
+SnapRef runs with BF16, INT8 and INT4 DiTs. Add ordinary runtime LoRAs with `--lora` (server: `loras`); they apply to both reference prefill and denoising. The usual LoRA placement limits apply: on pre-Ampere GPUs use `high` (INT8 ConvRot) or `reference` (BF16) for this combination. SnapRef cannot be combined with edit adapters, Control, vision references, a replacement time embedding or a separate SLG row. The negative-row `--skip-layers` setting remains available.
 
 ### Planned: integrate now, enabled later
 

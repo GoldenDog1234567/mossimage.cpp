@@ -180,6 +180,7 @@ struct ComputeConfig {
   bool nvfp4_lora_ffn = false;
   std::int64_t nvfp4_delta_cols = 0;
   bool fp16_2lvl = false;  // near-lossless 2-level FP16 acceleration for bf16 block GEMMs (sm_80+)
+  std::int64_t lora_up_rank = 0;  // widest active up_gate B to unpermute for SnapRef prefill
   bool operator==(const ComputeConfig&) const = default;
 };
 

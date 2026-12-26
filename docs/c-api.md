@@ -352,8 +352,9 @@ A SnapRef Moss TA adapter (`MI_CAP_SNAPREF`; [ArcAnima/SnapRef](https://github.c
 | `snapref_fidelity` | 1 | [0, 1]: the share of the adapter applied to the positive CFG row only (1) versus both rows (0) |
 
 - Each reference is sized within `reference_max_edge` and VAE-encoded independently. PNG alpha is preserved.
-- An active SnapRef cannot be combined with runtime LoRAs (`loras`), a baked edit adapter, a control adapter, vision references, a replacement time embedding or an SLG row (`slg_scale > 0`): `MI_ERR_INVALID_ARGUMENT`. `uncond_skip_layers` stays available and skips the negative row only.
-- The report's `references` object gains `snapref: {adapter, bank, strength, fidelity, cache_hits}`, and `timings.snapref_setup` is the bank setup. In `balanced` and `max_speed` the engine may keep one unrotated K/V bank (up to 256 MiB within the host budget) across calls, so a call with the same adapter and references skips their encoding and prefill even with another prompt.
+- Runtime [LoRAs](#loras) apply to both reference prefill and denoising with their usual placement and strengths. `snapref_fidelity` affects only SnapRef, not the LoRAs.
+- An active SnapRef cannot be combined with a runtime or baked edit adapter (`moss-edit-lora`), a control adapter, vision references, a replacement time embedding or an SLG row (`slg_scale > 0`): `MI_ERR_INVALID_ARGUMENT`. The engine identifies runtime edit adapters when it loads the LoRA stack. `uncond_skip_layers` stays available and skips the negative row only.
+- The report's `references` object gains `snapref: {adapter, bank, strength, fidelity, cache_hits}`, and `timings.snapref_setup` is the bank setup. In `balanced` and `max_speed` the engine may keep one unrotated K/V bank (up to 256 MiB within the host budget) across calls. A different prompt can reuse it; changing the LoRA files, order, strengths or effective placement requires a new prefill.
 - It is the same engine path as `moss-infer generate --snapref ... --reference ...` (`docs/integration.md`, "Mini Encoder and SnapRef Moss"). SnapRef runs on BF16, INT8 and INT4 DiTs.
 
 ### Vision references

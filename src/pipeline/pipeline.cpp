@@ -548,8 +548,8 @@ void validate(const Request& r) {
         r.snapref.fidelity < 0 || r.snapref.fidelity > 1) {
       throw std::invalid_argument("SnapRef needs finite strength >= 0 and fidelity in [0, 1].");
     }
-    if (r.snapref.enabled() && (!r.loras.empty() || r.control.enabled() || r.vision.enabled())) {
-      throw std::invalid_argument("SnapRef cannot be combined with runtime LoRAs, Control, or vision references.");
+    if (r.snapref.enabled() && (r.control.enabled() || r.vision.enabled())) {
+      throw std::invalid_argument("SnapRef cannot be combined with Control or vision references.");
     }
   }
   // SnapRef and edit references share the image inputs and token limits.
@@ -1095,6 +1095,15 @@ Pipeline::Impl::CallModels Pipeline::Impl::setup_models(const Request& req, Resu
       files += (ctl != nullptr && i + 1 == loras.size() ? "|control:" : "|") +
                util::path_utf8(util::path_key(loras[i].path)) + "#" + file_stamp(util::file_info(loras[i].path));
     }
+    // Check both new and cached stacks before replacing a working stack or changing its strengths.
+    const auto check_snapref = [&](const lora::LoraStack& stack) {
+      if (!req.snapref.enabled()) return;
+      for (const auto& f : stack.reports()) {
+        if (f.format == "moss-edit-lora") {
+          throw std::invalid_argument("SnapRef cannot be combined with an edit adapter (moss-edit-lora): " + f.file);
+        }
+      }
+    };
     if (!m.lora_stack || files != m.lora_files_key) {
       for (const lora::LoraSpec& l : req.loras) {
         if (control::is_control_file(l.path)) {
@@ -1124,6 +1133,7 @@ Pipeline::Impl::CallModels Pipeline::Impl::setup_models(const Request& req, Resu
         lo.base_format = [](std::string_view) { return lora::BaseFormat::kBf16; };
       }
       auto stack = std::make_unique<lora::LoraStack>(loras, lora::moss_dit_targets(), lo);
+      check_snapref(*stack);
       moss_dit::check_lora_merges(*stack, src.quant.get());  // before anything is released or loaded
       // The side branches live outside the arena: make room first when a held arena leaves too little free memory
       // (the arena is recreated at the plan's size below), and retry once if the allocation still fails.
@@ -1148,6 +1158,7 @@ Pipeline::Impl::CallModels Pipeline::Impl::setup_models(const Request& req, Resu
       m.lora_files_key = files;
       tm.lora_load_s += since(t0l);
     } else {
+      check_snapref(*m.lora_stack);
       bool changed = false;
       for (int i = 0; i < m.lora_stack->files(); ++i) {
         const float strength = loras[static_cast<std::size_t>(i)].strength;
@@ -1210,19 +1221,20 @@ Pipeline::Impl::CallModels Pipeline::Impl::setup_models(const Request& req, Resu
   return {&b, &src, &tes, &vs, ctl, merge_key};
 }
 
+// File stamps and placement identify the stack, but the weights and prefilled K/V also depend on exact strengths.
+static std::string lora_state_key(std::string files, const lora::LoraStack& stack) {
+  for (int i = 0; i < stack.files(); ++i) {
+    char strength[32];
+    std::snprintf(strength, sizeof(strength), "|%a", static_cast<double>(stack.strength(i)));
+    files += strength;
+  }
+  return files;
+}
+
 void Pipeline::Impl::switch_merges(const std::string& merge_key, Timings& tm) {
   Impl& m = *this;
   const auto t0m = Clock::now();
-  // The stack and its strengths name the merged bits: switching back to them later stores the DiT's kept copy.
-  std::string memo_key;
-  if (!merge_key.empty()) {
-    memo_key = merge_key;
-    for (int i = 0; i < m.lora_stack->files(); ++i) {
-      char strength[32];
-      std::snprintf(strength, sizeof(strength), "|%a", static_cast<double>(m.lora_stack->strength(i)));
-      memo_key += strength;
-    }
-  }
+  const auto memo_key = merge_key.empty() ? std::string{} : lora_state_key(merge_key, *m.lora_stack);
   try {
     if (m.dit->rebase_merges(merge_key.empty() ? nullptr : m.lora_stack.get(), memo_key)) m.dit_merge_key = merge_key;
   } catch (...) {
@@ -1803,6 +1815,11 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
     append_file(req.snapref.adapter);
     append_file(enc_src->file);
     for (const auto& file : src.files) append_file(file);
+    // A side-branch-only stack has an empty merge_key but still changes the reference projections.
+    if (m.lora_stack) {
+      const auto key = lora_state_key(m.lora_files_key, *m.lora_stack);
+      snap_key += ":loras:" + std::to_string(key.size()) + ":" + key;
+    }
     for (std::size_t i = 0; i < ref_sizes.size(); ++i) {
       const auto& im = *req.references.images[i];
       snap_key += ":" + std::to_string(im.width) + "x" + std::to_string(im.height) + "x" + std::to_string(im.channels) +

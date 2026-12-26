@@ -624,7 +624,8 @@ class CpuProtocolTest(ProtocolTestBase):
             (snap(bank="style"), '"snapref" has an unknown member "bank"'),
             (snap(mode="multi"), "SnapRef multi needs at least two reference images"),
             # The C API's own rules for the fields (mi_gen_params_validate -> pipeline::validate).
-            (dict(snap(), loras=[{"path": adapter, "strength": 1}]), "SnapRef cannot be combined with runtime LoRAs"),
+            (dict(snap(), control={"adapter": adapter}), "SnapRef cannot be combined with Control"),
+            (dict(snap(), vision_references={"images": [ref]}), "vision references"),
             (dict(snap(), slg_scale=2, slg_layers=[22]), "Reference images do not work with an SLG row"),
         ]
         for i, (params, text) in enumerate(bad):
@@ -639,6 +640,8 @@ class CpuProtocolTest(ProtocolTestBase):
         # Every valid value passes the pre-check (the missing engine answers next).
         preload = {"references": base["references"]}
         for i, params in enumerate([snap(), snap(mode="style", strength=0.5, fidelity=0.4),
+                                    dict(snap(), loras=[{"path": adapter, "strength": 0.75}], lora_placement="merge"),
+                                    dict(snap(), loras=[{"path": adapter}], lora_placement="side_branch"),
                                     snap(mode="character", strength=0), snap(mode="auto", strength=2, fidelity=0)]):
             self.assertError(self.server.call("generate", dict(base, **params), id="ok%d" % i), "no_engine", "ok%d" % i)
             self.assertError(self.server.call("preload", dict(preload, **params), id="pl%d" % i), "no_engine", "pl%d" % i)
@@ -1577,6 +1580,61 @@ class GpuProtocolTest(ProtocolTestBase):
             self.assertIn(text, message)
             for c_name in ("mi_", "MI_", "_dir", "_path", "init_image_path", "mask_path"):
                 self.assertNotIn(c_name, message)
+
+    def test_snapref_lora_cache(self):
+        """The same engine must prefill again after a strength change, including with only side branches."""
+        self.load_base()
+        ref = os.path.join(self.tmp, "reference.png")
+        write_png(ref, 128, 128, lambda x, y: (2 * x, 2 * y, 60))
+        # A small TA bank: no projection increments, unit attention gains. Use CFG 1 so no ordinary
+        # negative-row forward can hide a missing LoRA on the SnapRef path.
+        snap = os.path.join(self.tmp, "snap.safetensors")
+        meta = dict(format="snapref-moss/1", wiring="TA", layers=42, heads=24, dim=3072, rank=8, alpha=8)
+        tensors = []
+        for layer in range(42):
+            for site in ("q", "k", "v", "o", "ffn_up_gate", "ffn_down"):
+                for bank in (("read", "draw") if site in ("q", "o") else ("read",)):
+                    name = f"{bank}.layers.{layer}.{site}"
+                    tensors += [(name + ".A", [8, 8192 if site == "ffn_down" else 3072]),
+                                (name + ".B", [16384 if site == "ffn_up_gate" else 3072, 8])]
+        write_safetensors(snap, tensors + [("lam", [42, 24])], {"snapref": json.dumps(meta)})
+        with open(snap, "r+b") as f:
+            f.seek(-2 * 42 * 24, os.SEEK_END)
+            f.write(struct.pack("<H", 0x3f80) * (42 * 24))  # bf16 1
+        style = os.path.join(self.tmp, "style.safetensors")
+        module = "layers.0.proj.v"
+        write_safetensors(style, [(module + ".lora_A.weight", [1, 3072]), (module + ".lora_B.weight", [3072, 1])])
+        with open(style, "r+b") as f:
+            f.seek(-4 * 3072, os.SEEK_END)
+            f.write(struct.pack("<HH", 0x3d80, 0xbd80) * 3072)  # bf16 +/- 1/16
+        request = dict(prompt="a red apple", width=128, height=128, seed=42, steps=2, cfg=1,
+                       references={"images": [ref]}, snapref={"adapter": snap}, save_metadata=False)
+
+        def generate(name, path, strength):
+            events = []
+            params = dict(request, output=os.path.join(self.tmp, name + ".png"), loras=[dict(path=path, strength=strength)])
+            gid = self.server.send("generate", params)
+            self.assertEqual(self.server.response(gid, events=events)["result"], {"accepted": True})
+            return self.wait_done(gid, events)
+
+        def image(name, strength, hits):
+            done = generate(name, style, strength)
+            self.assertEqual(done["status"], "ok", done)
+            self.assertEqual(done["report"]["references"]["snapref"]["cache_hits"], hits)
+            data = b"".join(body for kind, body in png_chunks(done["image"]) if kind == b"IDAT")
+            self.assertTrue(data)
+            return zlib.crc32(data)
+
+        first = image("first", 0.75, 0)
+        self.assertEqual(image("repeat", 0.75, 1), first)
+        edit = os.path.join(self.tmp, "edit.safetensors")
+        write_safetensors(edit, [(module + ".lora_A", [1, 3072]), (module + ".lora_B", [3072, 1])],
+                          {"adapter_config": json.dumps({"format": "moss-edit-lora", "modules": {module: {"alpha": 1}}})})
+        refused = generate("edit", edit, 1)
+        self.assertEqual(refused["status"], "error", refused)
+        self.assertIn("moss-edit-lora", refused["error"]["message"])
+        self.assertNotEqual(image("off", 0, 0), first)
+        self.assertEqual(image("restored", 0.75, 0), first)
 
     def test_control_and_step_cache(self):
         community = os.environ.get("MOSS_COMMUNITY_MODELS") or "/workspace/Models/community"
