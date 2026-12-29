@@ -23,6 +23,14 @@ A launcher that crashes or is killed normally closes the server's stdin, and the
 
 If `<pid>` is not running at startup, the server exits with status 1. A malformed value is a usage error (status 2).
 
+### Idle unload
+
+By default, `moss-server` unloads the engine after **one idle hour**. Set `MOSS_IDLE_UNLOAD_SECONDS` to a number of seconds from 0 to 86400 at startup (`3600` by default, `0` disables the timer). A launcher managing its own queue, like the Flask WebUI, can disable the child timer and send `unload` when its queue has been idle that long.
+
+The timer starts after `load` and restarts after `session_close` or when a job finishes, even on cancellation or failure. Running jobs and open component sessions prevent idle unload. `status`, `hello`, `inspect` and `check` do not restart the timer.
+
+After an idle unload, `status` reports `unloaded`. The process retains only the last successful `load` settings for automatic engine creation on the next `generate`, `preload` or `session_open`. A `release` returns `no_engine` instead of reloading. Explicit `unload` forgets the settings too, even if the timer already freed the engine; the next job then needs `load`.
+
 ## Security
 
 The server trusts its launcher completely: whoever writes to its stdin has the server's file-system rights. The protocol is a local pipe between a launcher and the child it spawned, not an interface for untrusted input.
@@ -68,7 +76,7 @@ Unknown members in `params` are rejected (`invalid_params`), so a typo cannot be
 | `method_not_found` | unknown `method` |
 | `invalid_params` | wrong parameter type or value, unknown parameter, a string containing NUL (`\u0000`: the C API's strings are NUL-terminated), or a generation request the engine rejects (the message uses the official app's wording) |
 | `unsupported_protocol` | `hello` asked for another protocol version |
-| `no_engine` | a valid `generate`, `preload`, `release` or `session_open` before `load` |
+| `no_engine` | a valid `generate`, `preload`, `release` or `session_open` before `load` or after explicit `unload`; also `release` after an idle unload |
 | `no_session` | a valid component call (other than `session_open` and `session_close`) without an open session |
 | `cancelled` | a component call cancelled before it started or while it ran (`cancel`, `run_end`, `session_close`) |
 | `busy` | a valid `generate`, `preload` or `release`, or `load` or `unload`, while a job (a generation, preload or release) runs; an `inspect` while two run; `session_open` while a session is open; a session call while a job runs, and a job while a session call is queued or running; the engine's `MI_ERR_BUSY` for a component call |
@@ -455,6 +463,8 @@ A refusal is a result: `ok` false, `refused_by` `"load"` or `"generate"`, and `e
 ### `unload`
 
 Releases the engine and its device memory, and answers `{"unloaded": true}`, or `false` when nothing was loaded. While a job runs it answers `busy`. A launcher that wants the GPU back but keeps the model selected sends `release` instead: it keeps the engine (and optionally the weights in RAM), so the next `generate` needs no `load`.
+
+`unload` also drops the engine's host copies and in-memory caches. On glibc the server asks the allocator to return free heap pages to the OS. The server and CUDA context can still use some memory; `inspect` remains available.
 
 ### `shutdown`
 
