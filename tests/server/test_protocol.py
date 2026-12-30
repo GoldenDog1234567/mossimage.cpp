@@ -300,13 +300,15 @@ class CpuProtocolTest(ProtocolTestBase):
                                                "preload": True, "release": True, "certificate_dirs": False,
                                                "te_host_pin": True, "progress_fraction": True, "inspect": True,
                                                "references": True, "check": True, "components": True,
-                                               "vision_references": True, "vision_guidance": True, "bf16_fast": True})
+                                               "vision_references": True, "vision_guidance": True, "bf16_fast": True,
+                                               "snapref": True})
         self.assertEqual(set(res["values"]), {"mode", "block_path", "tier", "attention", "dit_direct_io", "te_host_pin",
                                               "sampler", "scheduler", "noise_layout", "noise_source", "resize",
-                                              "mask_encoding", "step_cache", "lora_placement", "guidance", "output",
-                                              "dtype"})
+                                              "mask_encoding", "step_cache", "lora_placement", "snapref.mode",
+                                              "guidance", "output", "dtype"})
         self.assertEqual(res["values"]["tier"], ["reference", "high", "turbo"])  # exactly the accepted names
         self.assertEqual(res["values"]["mode"], ["min_memory", "balanced", "max_speed"])
+        self.assertEqual(res["values"]["snapref.mode"], ["auto", "character", "style", "multi"])
         probe = res["probe"]
         self.assertGreaterEqual(probe["device_count"], probe["supported_device_count"])
         self.assertIn(probe["recommended_flavour"], ("cu12", "cu13", ""))
@@ -599,6 +601,51 @@ class CpuProtocolTest(ProtocolTestBase):
         for i, params in enumerate([vision(weight=0.5), vision(start=0.3, stop=1), vision(weight=1.5, start=0, stop=0.7)]):
             self.assertError(self.server.call("generate", dict(base, **params), id="ok%d" % i), "no_engine", "ok%d" % i)
 
+    def test_snapref_params(self):
+        """generate's (and preload's) snapref object: adapter, bank, strength, fidelity."""
+        adapter = os.path.join(self.tmp, "snapref.safetensors")
+        with open(adapter, "wb") as f:
+            f.write(b"read by the adapter's load, not by the pre-check")
+        ref = os.path.join(self.tmp, "reference.png")
+        write_png(ref, 32, 32, lambda x, y: (x * 8, y * 8, 0))
+        base = {"prompt": "a detective", "output": os.path.join(self.tmp, "x.png"), "references": {"images": [ref]}}
+        snap = lambda **kw: {"snapref": dict({"adapter": adapter}, **kw)}
+        bad = [
+            ({"snapref": adapter}, '"snapref" must be an object'),
+            ({"snapref": {}}, '"snapref.adapter" is required'),
+            ({"snapref": {"adapter": ""}}, '"snapref.adapter" must be a non-empty string'),
+            ({"snapref": {"adapter": adapter + ".missing"}}, "snapref.adapter: file not found"),
+            (snap(mode="sketch"), '"snapref.mode" must be "auto", "character", "style" or "multi"'),
+            (snap(mode=1), '"snapref.mode" must be'),
+            (snap(strength=-1), '"snapref.strength" must be a number >= 0'),
+            (snap(strength="1"), '"snapref.strength" must be a number'),
+            (snap(fidelity=1.5), '"snapref.fidelity" must be a number from 0 to 1'),
+            (snap(fidelity=-0.1), '"snapref.fidelity" must be a number from 0 to 1'),
+            (snap(bank="style"), '"snapref" has an unknown member "bank"'),
+            (snap(mode="multi"), "SnapRef multi needs at least two reference images"),
+            # The C API's own rules for the fields (mi_gen_params_validate -> pipeline::validate).
+            (dict(snap(), control={"adapter": adapter}), "SnapRef cannot be combined with Control"),
+            (dict(snap(), vision_references={"images": [ref]}), "vision references"),
+            (dict(snap(), slg_scale=2, slg_layers=[22]), "Reference images do not work with an SLG row"),
+        ]
+        for i, (params, text) in enumerate(bad):
+            r = self.server.call("generate", dict(base, **params), id=i)
+            self.assertError(r, "invalid_params", i)
+            self.assertIn(text, r["error"]["message"], params)
+            self.assertNotIn("snapref_adapter", r["error"]["message"], params)
+        # A reference-image-free SnapRef request: the C API's own rule.
+        r = self.server.call("generate", dict({"prompt": "x", "output": base["output"]}, **snap()), id="noref")
+        self.assertError(r, "invalid_params", "noref")
+        self.assertIn("SnapRef needs at least one reference image", r["error"]["message"])
+        # Every valid value passes the pre-check (the missing engine answers next).
+        preload = {"references": base["references"]}
+        for i, params in enumerate([snap(), snap(mode="style", strength=0.5, fidelity=0.4),
+                                    dict(snap(), loras=[{"path": adapter, "strength": 0.75}], lora_placement="merge"),
+                                    dict(snap(), loras=[{"path": adapter}], lora_placement="side_branch"),
+                                    snap(mode="character", strength=0), snap(mode="auto", strength=2, fidelity=0)]):
+            self.assertError(self.server.call("generate", dict(base, **params), id="ok%d" % i), "no_engine", "ok%d" % i)
+            self.assertError(self.server.call("preload", dict(preload, **params), id="pl%d" % i), "no_engine", "pl%d" % i)
+
     def test_control_and_accelerator_params(self):
         adapter = os.path.join(self.tmp, "control.safetensors")
         with open(adapter, "wb") as f:
@@ -842,6 +889,13 @@ class CpuProtocolTest(ProtocolTestBase):
         base = {"prompt": "a cat", "output": os.path.join(self.tmp, "x.png")}
         ds = os.path.join(self.tmp, "dataspace.safetensors")
         write_dataspace(ds, [1000, 750, 500, 250])
+        # snapref.mode lives in generate's "snapref" object; the adapter only has to exist for the pre-check.
+        snap = os.path.join(self.tmp, "snapref.safetensors")
+        with open(snap, "wb") as f:
+            f.write(b"read by the adapter's load, not by the pre-check")
+        ref = os.path.join(self.tmp, "reference.png")
+        write_png(ref, 16, 16, lambda x, y: (0, 0, 0))
+        snap_base = dict(base, references={"images": [ref, ref]})
         # The component methods' names: run_begin's guidance and output, conditioning_import's dtype (no session).
         component = {"guidance": ("run_begin", {"rows": [{"conditioning": 1}]}),
                      "output": ("run_begin", {"rows": [{"conditioning": 1}]}),
@@ -857,6 +911,9 @@ class CpuProtocolTest(ProtocolTestBase):
                     r = self.server.call("load", dict({"model": missing, "tier": "high"}, **{param: v}), id=v)
                     self.assertError(r, "invalid_argument", v)
                     self.assertIn("not found", r["error"]["message"])
+                elif param == "snapref.mode":
+                    params = dict(snap_base, snapref={"adapter": snap, "mode": v})
+                    self.assertError(self.server.call("generate", params, id=v), "no_engine", v)
                 else:
                     extra = {"dataspace": ds} if v == "dataspace" else {}
                     self.assertError(self.server.call("generate", dict(base, **{param: v}, **extra), id=v), "no_engine", v)
@@ -866,7 +923,10 @@ class CpuProtocolTest(ProtocolTestBase):
             method, params = ("load", {"model": missing}) if param in load_params else ("generate", dict(base))
             if param in component:
                 method, params = component[param]
-            r = self.server.call(method, dict(params, **{param: "not-a-value"}), id=param)
+            if param == "snapref.mode":
+                r = self.server.call(method, dict(snap_base, snapref={"adapter": snap, "mode": "not-a-value"}), id=param)
+            else:
+                r = self.server.call(method, dict(params, **{param: "not-a-value"}), id=param)
             self.assertError(r, "invalid_params", param)
             self.assertEqual(r["error"]["message"], '"%s" must be %s' % (param, listed))
 
@@ -1514,6 +1574,61 @@ class GpuProtocolTest(ProtocolTestBase):
             self.assertIn(text, message)
             for c_name in ("mi_", "MI_", "_dir", "_path", "init_image_path", "mask_path"):
                 self.assertNotIn(c_name, message)
+
+    def test_snapref_lora_cache(self):
+        """The same engine must prefill again after a strength change, including with only side branches."""
+        self.load_base()
+        ref = os.path.join(self.tmp, "reference.png")
+        write_png(ref, 128, 128, lambda x, y: (2 * x, 2 * y, 60))
+        # A small TA bank: no projection increments, unit attention gains. Use CFG 1 so no ordinary
+        # negative-row forward can hide a missing LoRA on the SnapRef path.
+        snap = os.path.join(self.tmp, "snap.safetensors")
+        meta = dict(format="snapref-moss/1", wiring="TA", layers=42, heads=24, dim=3072, rank=8, alpha=8)
+        tensors = []
+        for layer in range(42):
+            for site in ("q", "k", "v", "o", "ffn_up_gate", "ffn_down"):
+                for bank in (("read", "draw") if site in ("q", "o") else ("read",)):
+                    name = f"{bank}.layers.{layer}.{site}"
+                    tensors += [(name + ".A", [8, 8192 if site == "ffn_down" else 3072]),
+                                (name + ".B", [16384 if site == "ffn_up_gate" else 3072, 8])]
+        write_safetensors(snap, tensors + [("lam", [42, 24])], {"snapref": json.dumps(meta)})
+        with open(snap, "r+b") as f:
+            f.seek(-2 * 42 * 24, os.SEEK_END)
+            f.write(struct.pack("<H", 0x3f80) * (42 * 24))  # bf16 1
+        style = os.path.join(self.tmp, "style.safetensors")
+        module = "layers.0.proj.v"
+        write_safetensors(style, [(module + ".lora_A.weight", [1, 3072]), (module + ".lora_B.weight", [3072, 1])])
+        with open(style, "r+b") as f:
+            f.seek(-4 * 3072, os.SEEK_END)
+            f.write(struct.pack("<HH", 0x3d80, 0xbd80) * 3072)  # bf16 +/- 1/16
+        request = dict(prompt="a red apple", width=128, height=128, seed=42, steps=2, cfg=1,
+                       references={"images": [ref]}, snapref={"adapter": snap}, save_metadata=False)
+
+        def generate(name, path, strength):
+            events = []
+            params = dict(request, output=os.path.join(self.tmp, name + ".png"), loras=[dict(path=path, strength=strength)])
+            gid = self.server.send("generate", params)
+            self.assertEqual(self.server.response(gid, events=events)["result"], {"accepted": True})
+            return self.wait_done(gid, events)
+
+        def image(name, strength, hits):
+            done = generate(name, style, strength)
+            self.assertEqual(done["status"], "ok", done)
+            self.assertEqual(done["report"]["references"]["snapref"]["cache_hits"], hits)
+            data = b"".join(body for kind, body in png_chunks(done["image"]) if kind == b"IDAT")
+            self.assertTrue(data)
+            return zlib.crc32(data)
+
+        first = image("first", 0.75, 0)
+        self.assertEqual(image("repeat", 0.75, 1), first)
+        edit = os.path.join(self.tmp, "edit.safetensors")
+        write_safetensors(edit, [(module + ".lora_A", [1, 3072]), (module + ".lora_B", [3072, 1])],
+                          {"adapter_config": json.dumps({"format": "moss-edit-lora", "modules": {module: {"alpha": 1}}})})
+        refused = generate("edit", edit, 1)
+        self.assertEqual(refused["status"], "error", refused)
+        self.assertIn("moss-edit-lora", refused["error"]["message"])
+        self.assertNotEqual(image("off", 0, 0), first)
+        self.assertEqual(image("restored", 0.75, 0), first)
 
     def test_control_and_step_cache(self):
         community = os.environ.get("MOSS_COMMUNITY_MODELS") or "/workspace/Models/community"

@@ -36,7 +36,7 @@ inline constexpr int kMaxInputSide = 16384;
 inline constexpr std::int64_t kMaxInputPixels = 64'000'000;
 inline constexpr std::size_t kMaxImageFileBytes = std::size_t{64} << 20;
 
-// An 8-bit image, row-major [height, width, channels]: RGB (3 channels) or grayscale (1).
+// An 8-bit image, row-major [height, width, channels]: grayscale (1), RGB (3), or RGBA (4).
 struct Image {
   int width = 0, height = 0, channels = 3;
   std::vector<std::uint8_t> pixels;

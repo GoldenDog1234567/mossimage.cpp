@@ -337,6 +337,23 @@ Edit adapters (`MI_CAP_REFERENCE_IMAGES`; moss-edit-lora files such as `chinoll/
 
 `MI_TEXT_REFERENCES` gives the report's `references` object as JSON ("" when none ran); `MI_MESSAGE_REFERENCE_WARNING` warns about references without a moss-edit-lora adapter and an edit adapter without references. Reference images are `mi_generate()`'s only: a session's `plan_request` with them is `MI_ERR_INVALID_ARGUMENT`.
 
+### SnapRef adapters
+
+A SnapRef Moss TA adapter (`MI_CAP_SNAPREF`; [ArcAnima/SnapRef](https://github.com/ArcAnima/SnapRef), e.g. `snapref_moss_v4_fp8.safetensors`) reads the request's `reference_images` through its own image attention instead of an edit adapter. Set `snapref_adapter` (the file must exist) and give the images as for [reference images](#reference-images) (`reference_images`, `reference_max_edge`, at most 4); `snapref_mode` picks the adapter's bank, `snapref_strength` scales it and `snapref_fidelity` decides which CFG rows read it.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `snapref_adapter` | NULL = none | the adapter file, safetensors |
+| `snapref_mode` | `"auto"` | `"auto"`: the adapter's own bank (`"style"` for a v4 style arm); `"character"`, `"style"` or the embedded `"multi"` bank (at least two references). A bank the file does not carry fails `mi_generate()` with `MI_ERR_MODEL` |
+| `snapref_strength` | 1 | finite and >= 0; 0 turns the adapter off |
+| `snapref_fidelity` | 1 | [0, 1]: the share of the adapter applied to the positive CFG row only (1) versus both rows (0) |
+
+- Each reference is sized within `reference_max_edge` and VAE-encoded independently. PNG alpha is preserved.
+- Runtime [LoRAs](#loras) apply to both reference prefill and denoising with their usual placement and strengths. `snapref_fidelity` affects only SnapRef, not the LoRAs.
+- An active SnapRef cannot be combined with a runtime or baked edit adapter (`moss-edit-lora`), a control adapter, vision references, a replacement time embedding or an SLG row (`slg_scale > 0`): `MI_ERR_INVALID_ARGUMENT`. The engine identifies runtime edit adapters when it loads the LoRA stack. `uncond_skip_layers` stays available and skips the negative row only.
+- The report's `references` object gains `snapref: {adapter, bank, strength, fidelity, cache_hits}`, and `timings.snapref_setup` is the bank setup. In `balanced` and `max_speed` the engine may keep one unrotated K/V bank (up to 256 MiB within the host budget) across calls. A different prompt can reuse it; changing the LoRA files, order, strengths or effective placement requires a new prefill.
+- It is the same engine path as `moss-infer generate --snapref ... --reference ...` (`docs/integration.md`, "SnapRef Moss"). SnapRef runs on BF16, INT8 and INT4 DiTs.
+
 ### Vision references
 
 MOSS-Image's text encoder, Qwen3.5-9B, is a vision-language model. With vision references (`MI_CAP_VISION_REFERENCES`) its vision tower turns each of `vision_images` (at most 4, RGB) into prompt tokens that are placed at the start of the prompt, as ComfyUI-MOSSImageTextEncoder does: `<|vision_start|>`, one `<|image_pad|>` per token, `<|vision_end|>` per image, right after the template's `<|im_start|>user\n`. The DiT then conditions on the encoder's output as for any prompt, so the image steers the generation with no adapter. It is not an edit: nothing of the image's pixels is kept.
@@ -659,6 +676,7 @@ mi_session_close(engine);
 | `MI_CAP_VISION_REFERENCES` | 0x200000 | set | [vision references](#vision-references) in the text encoder |
 | `MI_CAP_VISION_GUIDANCE` | 0x400000 | set | vision reference weights and step windows |
 | `MI_CAP_BF16_FAST` | 0x800000 | set | `mi_engine_params.bf16_fast`: two-level FP16 acceleration on sm_80+ |
+| `MI_CAP_SNAPREF` | 0x2000000 | set | [SnapRef adapters](#snapref-adapters): `mi_gen_params.snapref_adapter`, `snapref_mode`, `snapref_strength`, `snapref_fidelity` |
 
 `MI_CAP_TIERS` covers `TURBO` as well. `mi_engine_params.dit_direct_io` has no bit of its own: it comes with the 160-byte `mi_engine_params`, which every library with `MI_CAP_PRELOAD` accepts.
 
@@ -696,12 +714,14 @@ Without a usable copy, `mi_probe()` still returns `MI_OK` with the reason in `cu
 
 ## Struct sizes
 
-A versioned struct only grows at the end, so a program built against an older header passes a smaller `struct_size`. The library accepts every size the struct has had:
+**Earlier Pascal branch builds:** rebuild C clients and update FFI bindings that used `MI_CAP_SNAPREF` at `0x800000`. Upstream 2.4 uses that bit for `bf16_fast`. This branch now uses `0x2000000` for SnapRef. Server parameter names are unchanged.
+
+A versioned struct only grows at the end, so a program built against an older upstream header passes a smaller `struct_size`. The library accepts these sizes:
 
 | Struct | Accepted `struct_size` |
 |---|---|
 | `mi_engine_params` | 80 (the 0.1.0 size, up to `_reserved1`), 120 (an earlier 0.2.0 header, up to `_reserved2`), 136 (0.2.0 and 1.0.0, up to `distill_dir`), 160 (2.0.0–2.3.1), 168 (2.4.0, with `bf16_fast`) |
-| `mi_gen_params` | 168 (the 0.1.0 size, up to `user_data`), 240 (an earlier 0.2.0 header, up to `_reserved2`), 320 (0.2.0 and 1.0.0, up to `distill_dir`), 376 (2.0.0, up to `step_cache_threshold`), 408 (2.1.0, with the reference images and `lora_placement`), 448 (with the vision references), 464 (2.3.0, with `vision_start` and `vision_stop`) |
+| `mi_gen_params` | 168 (the 0.1.0 size, up to `user_data`), 240 (an earlier 0.2.0 header, up to `_reserved2`), 320 (0.2.0 and 1.0.0, up to `distill_dir`), 376 (2.0.0, up to `step_cache_threshold`), 408 (2.1.0, with the reference images and `lora_placement`), 448 (with the vision references), 464 (2.3.0, with `vision_start` and `vision_stop`), 496 (2.4.0, with `snapref_adapter`, `snapref_mode`, `snapref_strength`, `snapref_fidelity`) |
 | `mi_timings` (output) | 104 (the 0.1.0 size, up to `vae_load_s`), 128 (0.2.0 and 1.0.0, up to `image_ops_s`), 144 (2.0.0) |
 | `mi_memory_stats` (output) | 56 (1.0.0, up to `host_private_peak_bytes`), 80 (2.0.0) |
 | `mi_probe_info` (output) | 576 (the first 0.2.0 size, up to `_reserved0`), 1624 (0.2.0 with the cuBLASLt fields) |
@@ -735,7 +755,7 @@ The enums are 4 bytes. ABI 1 is defined by this table: a change to an existing e
 | `mi_probe_info` | 1624 | `struct_size` 0, `driver_cuda_version` 8, `runtime_cuda_version` 12, `driver_compatible` 16, `device_count` 20, `supported_device_count` 24, `build_flavour[16]` 28, `recommended_flavour[16]` 44, `message[512]` 60, `_reserved0` 572; then `cublaslt_source[16]` 576, `cublaslt_version` 592, `_reserved1` 596, `cublaslt_path[512]` 600, `cublaslt_error[512]` 1112 |
 | `mi_engine_params` | 168 | `struct_size` 0, `model_path` 8, `model_format` 16, `mode` 20, `device_index` 24, `_reserved0` 28, `vram_budget_bytes` 32, `vram_reserve_bytes` 40, `host_ram_budget_bytes` 48, `cache_dir` 56, `embedding_cache` 64, `direct_io` 68, `block_path` 72, `_reserved1` 76; then `dit_file` 80, `text_encoder_file` 88, `vae_file` 96, `tier` 104, `attention` 108, `lora_strict` 112, `_reserved2` 116; then `time_embedding_file` 120, `distill_dir` 128; then `certificate_dirs` 136, `certificate_dirs_count` 144, `dit_direct_io` 152, `te_host_pin` 156 (160 bytes); then `bf16_fast` 160, `_reserved3` 164 (168 bytes) |
 | `mi_progress` | 56 | `struct_size` 0, `phase` 8, `step` 12, `total_steps` 16, `_reserved0` 20, `step_seconds` 24, `elapsed_seconds` 32; then `fraction` 40, `eta_seconds` 48 |
-| `mi_gen_params` | 320 | `struct_size` 0, `prompt` 8, `negative_prompt` 16, `width` 24, `height` 28, `steps` 32, `_reserved0` 36, `cfg` 40, `shift` 48, `seed` 56, `uncond_skip_layers` 64, `uncond_skip_layers_count` 72, `slg_layers` 80, `slg_layers_count` 88, `slg_scale` 96, `slg_start` 104, `slg_stop` 112, `max_sequence_length` 120, `sampler` 124, `progress_callback` 128, `plan_callback` 136, `preview_callback` 144, `preview_interval` 152, `_reserved1` 156, `user_data` 160; then `scheduler` 168, `noise_layout` 172, `noise_source` 176, `save_metadata` 180, `flow_multiplier` 184, `eta` 192, `s_noise` 200, `dataspace_path` 208, `loras` 216, `loras_count` 224, `include_prompts` 232, `_reserved2` 236; then `init_image` 240, `init_image_path` 248, `mask` 256, `mask_path` 264, `mask_encoding` 272, `resize` 276, `denoise_strength` 280, `hires_width` 288, `hires_height` 292, `hires_strength` 296, `hires_steps` 304, `_reserved3` 308, `distill_dir` 312; then `control_adapter` 320, `control_lora_strength` 328, `control_images` 336, `control_images_count` 344, `cfg_truncation` 352, `step_cache` 360, `_reserved4` 364, `step_cache_threshold` 368; then `reference_images` 376, `reference_images_count` 384, `reference_max_edge` 392, `_reserved5` 396, `lora_placement` 400, `_reserved6` 404 (408 bytes); then `vision_images` 408, `vision_images_count` 416, `vision_max_pixels` 424, `vision_weight` 432, `vision_in_negative` 440, `_reserved7` 444 (448 bytes); then `vision_start` 448, `vision_stop` 456 (464 bytes) |
+| `mi_gen_params` | 496 | `struct_size` 0, `prompt` 8, `negative_prompt` 16, `width` 24, `height` 28, `steps` 32, `_reserved0` 36, `cfg` 40, `shift` 48, `seed` 56, `uncond_skip_layers` 64, `uncond_skip_layers_count` 72, `slg_layers` 80, `slg_layers_count` 88, `slg_scale` 96, `slg_start` 104, `slg_stop` 112, `max_sequence_length` 120, `sampler` 124, `progress_callback` 128, `plan_callback` 136, `preview_callback` 144, `preview_interval` 152, `_reserved1` 156, `user_data` 160; then `scheduler` 168, `noise_layout` 172, `noise_source` 176, `save_metadata` 180, `flow_multiplier` 184, `eta` 192, `s_noise` 200, `dataspace_path` 208, `loras` 216, `loras_count` 224, `include_prompts` 232, `_reserved2` 236; then `init_image` 240, `init_image_path` 248, `mask` 256, `mask_path` 264, `mask_encoding` 272, `resize` 276, `denoise_strength` 280, `hires_width` 288, `hires_height` 292, `hires_strength` 296, `hires_steps` 304, `_reserved3` 308, `distill_dir` 312; then `control_adapter` 320, `control_lora_strength` 328, `control_images` 336, `control_images_count` 344, `cfg_truncation` 352, `step_cache` 360, `_reserved4` 364, `step_cache_threshold` 368; then `reference_images` 376, `reference_images_count` 384, `reference_max_edge` 392, `_reserved5` 396, `lora_placement` 400, `_reserved6` 404 (408 bytes); then `vision_images` 408, `vision_images_count` 416, `vision_max_pixels` 424, `vision_weight` 432, `vision_in_negative` 440, `_reserved7` 444 (448 bytes); then `vision_start` 448, `vision_stop` 456 (the 2.3.0 layout ends here, 464 bytes); then `snapref_adapter` 464, `snapref_mode` 472, `snapref_strength` 480, `snapref_fidelity` 488 (496 bytes) |
 | `mi_lora` | 16 | `path` 0, `strength` 8 (array element, no `struct_size`: frozen as it is) |
 | `mi_image` | 24 | `pixels` 0, `width` 8, `height` 12, `channels` 16, `_reserved0` 20 (no `struct_size`: frozen as it is) |
 | `mi_control_image` | 48 | `kind` 0, `image` 8, `image_path` 16, `strength` 24, `start` 32, `end` 40 (array element, no `struct_size`: frozen as it is) |
@@ -781,6 +801,7 @@ History, all with `MI_ABI_VERSION` 1:
 - 2.1.0, reference images and LoRA placement (additive): `mi_gen_params` grew to 408 bytes (`reference_images`, `reference_images_count`, `reference_max_edge`, `_reserved5`, `lora_placement`, `_reserved6`), as trailing fields; the 376-byte layout stays accepted (no reference images, the default placement). `mi_reference_image` (24 bytes), `mi_lora_placement`, `MI_CAP_REFERENCE_IMAGES` (0x80000), `MI_TEXT_REFERENCES` (19) and `MI_MESSAGE_REFERENCE_WARNING` (5) were added.
 - 2.3.0, vision references (additive): `mi_gen_params` grew to 448 bytes (`vision_images`, `vision_images_count`, `vision_max_pixels`, `vision_weight`, `vision_in_negative`, `_reserved7`) with `MI_CAP_VISION_REFERENCES` (0x200000), then to 464 (`vision_start`, `vision_stop`) with `MI_CAP_VISION_GUIDANCE` (0x400000), as trailing fields; the earlier layouts stay accepted. `vision_weight` now guides the sampling at every size; in the first prereleases it faded the images toward gray ([Vision references](#vision-references)).
 - 2.4.0, 2-level FP16 BF16 acceleration (additive): `mi_engine_params` grew to 168 bytes (`bf16_fast`, `_reserved3`) with `MI_CAP_BF16_FAST` (0x800000), as trailing fields; the 160-byte and earlier layouts stay accepted (running without `bf16_fast`).
+- Pascal branch extensions to 2.4.0: `mi_gen_params` grew to 496 bytes for [SnapRef adapters](#snapref-adapters) (`MI_CAP_SNAPREF`, 0x2000000).
 
 ## Symbol visibility
 

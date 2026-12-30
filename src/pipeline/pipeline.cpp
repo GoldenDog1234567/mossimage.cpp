@@ -216,13 +216,24 @@ std::size_t denoise_stack_bytes(const DenoiseStack& d, moss_dit::BlockPath path,
   if (d.ref_tokens > 0) {
     // Reference images: the pass's key / value cache below the loop, and before the loop the prefill over the
     // uploaded reference latents; the forwards read the cache through their slots.
-    const std::size_t cache = align_up(moss_dit::MossDit::reference_cache_bytes(d.ref_tokens));
+    std::size_t cache = align_up(moss_dit::MossDit::reference_cache_bytes(d.ref_tokens));
     const std::size_t ref_latents = static_cast<std::size_t>(d.ref_tokens) * moss_dit::kLatentChannels * sizeof(float) +
                                     static_cast<std::size_t>(d.ref_images) * runtime::kArenaAlign;
-    const std::size_t ref_forward = moss_dit::MossDit::workspace_bytes(lh, lw, d.rows, path, config, &route, d.ref_tokens);
-    const std::size_t prefill = moss_dit::MossDit::prefill_workspace_bytes(d.ref_tokens, path, config, &route);
+    const std::size_t ref_forward = d.snap != nullptr
+        ? moss_dit::MossDit::workspace_bytes(lh, lw, d.rows, path, config, &route, 0, d.snap->rank())
+        : moss_dit::MossDit::workspace_bytes(lh, lw, d.rows, path, config, &route, d.ref_tokens);
+    std::size_t prefill = moss_dit::MossDit::prefill_workspace_bytes(d.ref_tokens, path, config, &route,
+                                                                     d.snap != nullptr ? d.ref_images : 0);
+    if (d.snap != nullptr) {
+      cache = align_up(moss_dit::SnapRef::cache_bytes(d.ref_tokens, d.snap_negative_keys)) + d.snap->draw_bytes() +
+              align_up(moss_dit::kLayers * moss_dit::kHeads * sizeof(float)) + align_up(2 * sizeof(std::int32_t));
+      prefill += d.snap->read_bytes() + align_up(d.snap->staging_bytes()) + bf16_rows(1, moss_dit::kDim) +
+                 moss_dit::SnapWork::bytes(d.ref_tokens, d.snap->rank(), true);
+    }
+    const std::size_t prepare = d.snap != nullptr ? align_up(d.snap->staging_bytes()) : 0;
     return refined_bytes + std::max(refine_need, latents + control_bytes + preview_bytes + cache +
-                                                     std::max({d.loop_bytes + ref_forward, ref_latents + prefill,
+                                                     std::max({d.loop_bytes + ref_forward, prepare,
+                                                               d.snap_cached ? 0 : ref_latents + prefill,
                                                                d.from_image ? lat : std::size_t{0}}));
   }
   return refined_bytes + std::max(refine_need, latents + control_bytes + preview_bytes +
@@ -344,7 +355,16 @@ ReferenceSize reference_size(int width, int height, int max_edge) {
   return {aligned(width), aligned(height)};
 }
 
-Image reference_pixels(const Image& image, int max_edge) {
+namespace {
+
+ReferenceSize snap_reference_size(int width, int height, int max_edge) {
+  constexpr double max_pixels = 524288;
+  const double scale = std::min({1.0, std::sqrt(max_pixels / (static_cast<double>(width) * height)),
+                                 static_cast<double>(max_edge / 16 * 16) / std::max(width, height)});
+  return {std::max(16, static_cast<int>(width * scale) / 16 * 16), std::max(16, static_cast<int>(height * scale) / 16 * 16)};
+}
+
+Image reference_rgb(const Image& image, bool composite) {
   Image rgb;
   rgb.width = image.width;
   rgb.height = image.height;
@@ -354,15 +374,39 @@ Image reference_pixels(const Image& image, int max_edge) {
   if (image.channels == 3) {
     rgb.pixels = image.pixels;
   } else {
-    // PIL convert("RGB"): L replicated, RGBA's alpha dropped (no compositing).
     rgb.pixels.resize(n * 3);
     for (std::size_t i = 0; i < n; ++i) {
+      const unsigned alpha = composite && image.channels == 4 ? image.pixels[4 * i + 3] : 255;
       for (int c = 0; c < 3; ++c) {
+        const unsigned v = image.pixels[image.channels == 1 ? i : 4 * i + static_cast<std::size_t>(c)];
         rgb.pixels[3 * i + static_cast<std::size_t>(c)] =
-            image.pixels[image.channels == 1 ? i : 4 * i + static_cast<std::size_t>(c)];
+            static_cast<std::uint8_t>((v * alpha + 255 * (255 - alpha) + 127) / 255);
       }
     }
   }
+  return rgb;
+}
+
+Image snap_reference_pixels(const Image& image, const ReferenceSize& s) {
+  Image rgb = reference_rgb(image, true);
+  const double scale = std::max(static_cast<double>(s.width) / rgb.width, static_cast<double>(s.height) / rgb.height);
+  const int nw = std::max(s.width, static_cast<int>(std::ceil(rgb.width * scale)));
+  const int nh = std::max(s.height, static_cast<int>(std::ceil(rgb.height * scale)));
+  if (nw != rgb.width || nh != rgb.height) rgb = resize_lanczos(rgb, nw, nh);
+  if (nw == s.width && nh == s.height) return rgb;
+  Image out{s.width, s.height, 3, std::vector<std::uint8_t>(image_bytes_of(s.height, s.width)), image.name};
+  for (int y = 0; y < s.height; ++y) {
+    const std::size_t src = (static_cast<std::size_t>(y + (nh - s.height) / 2) * nw + (nw - s.width) / 2) * 3;
+    std::copy_n(rgb.pixels.data() + src, static_cast<std::size_t>(s.width) * 3,
+                out.pixels.data() + static_cast<std::size_t>(y) * s.width * 3);
+  }
+  return out;
+}
+
+}  // namespace
+
+Image reference_pixels(const Image& image, int max_edge) {
+  const Image rgb = reference_rgb(image, false);
   const ReferenceSize s = reference_size(image.width, image.height, max_edge);
   if (s.width == rgb.width && s.height == rgb.height) return rgb;
   Image out = resize_lanczos(rgb, s.width, s.height);
@@ -498,8 +542,18 @@ void validate(const Request& r) {
     }
     if (!(0 <= c.start && c.start <= c.end && c.end <= 1)) throw std::invalid_argument(what + ": require 0 <= start <= end <= 1.");
   }
-  // Reference images (the edit layout).
-  if (r.references.enabled()) {
+  if (!r.snapref.adapter.empty()) {
+    if (!r.references.enabled()) throw std::invalid_argument("SnapRef needs at least one reference image.");
+    if (!std::isfinite(r.snapref.strength) || r.snapref.strength < 0 || !std::isfinite(r.snapref.fidelity) ||
+        r.snapref.fidelity < 0 || r.snapref.fidelity > 1) {
+      throw std::invalid_argument("SnapRef needs finite strength >= 0 and fidelity in [0, 1].");
+    }
+    if (r.snapref.enabled() && (r.control.enabled() || r.vision.enabled())) {
+      throw std::invalid_argument("SnapRef cannot be combined with Control or vision references.");
+    }
+  }
+  // SnapRef and edit references share the image inputs and token limits.
+  if (r.references.enabled() && (r.snapref.adapter.empty() || r.snapref.enabled())) {
     const Request::References& refs = r.references;
     if (refs.images.size() > static_cast<std::size_t>(kMaxReferenceImages)) {
       throw std::invalid_argument("At most " + std::to_string(kMaxReferenceImages) + " reference images.");
@@ -520,7 +574,8 @@ void validate(const Request& r) {
         throw std::invalid_argument(what + " must have 1, 3 or 4 channels (grayscale, RGB or RGBA).");
       }
       check_image(*im, im->channels, what.c_str());
-      const ReferenceSize s = reference_size(im->width, im->height, refs.max_edge);
+      const ReferenceSize s = r.snapref.enabled() ? snap_reference_size(im->width, im->height, refs.max_edge)
+                                                   : reference_size(im->width, im->height, refs.max_edge);
       tokens += std::int64_t{s.width / 16} * (s.height / 16);
     }
     if (tokens > kMaxReferenceTokens) {
@@ -710,6 +765,10 @@ GenerationMetadata generation_metadata(const Request& q, const Result& r) {
     for (const auto& im : q.references.images) refs += (refs.empty() ? "" : "; ") + image_label(*im);
     m.extra.emplace_back("references", refs);
     m.extra.emplace_back("reference_max_edge", std::to_string(q.references.max_edge));
+    if (!r.references.snapref_bank.empty()) {
+      m.extra.emplace_back("snapref", util::path_utf8(q.snapref.adapter.filename()) + " (" + r.references.snapref_bank +
+                                         ", strength " + num(q.snapref.strength) + ", fidelity " + num(q.snapref.fidelity) + ")");
+    }
   }
   // P6b accelerators that changed the image.
   if (q.accel.cfg_truncation < 1.0 && q.cfg != 1.0) m.extra.emplace_back("cfg_truncation", num(q.accel.cfg_truncation));
@@ -773,6 +832,7 @@ ReleaseReport Pipeline::release_device_memory(bool keep_host_copy, const std::at
   m.control_key.clear();
   MI_CUDA_CHECK(cudaDeviceSynchronize());
   if (!keep_host_copy) {
+    m.snap_cache = {};
     m.dit_host.reset();
     m.dit_host_src = nullptr;
     m.drop_te_host();
@@ -1033,6 +1093,15 @@ Pipeline::Impl::CallModels Pipeline::Impl::setup_models(const Request& req, Resu
       files += (ctl != nullptr && i + 1 == loras.size() ? "|control:" : "|") +
                util::path_utf8(util::path_key(loras[i].path)) + "#" + file_stamp(util::file_info(loras[i].path));
     }
+    // Check both new and cached stacks before replacing a working stack or changing its strengths.
+    const auto check_snapref = [&](const lora::LoraStack& stack) {
+      if (!req.snapref.enabled()) return;
+      for (const auto& f : stack.reports()) {
+        if (f.format == "moss-edit-lora") {
+          throw std::invalid_argument("SnapRef cannot be combined with an edit adapter (moss-edit-lora): " + f.file);
+        }
+      }
+    };
     if (!m.lora_stack || files != m.lora_files_key) {
       for (const lora::LoraSpec& l : req.loras) {
         if (control::is_control_file(l.path)) {
@@ -1062,6 +1131,7 @@ Pipeline::Impl::CallModels Pipeline::Impl::setup_models(const Request& req, Resu
         lo.base_format = [](std::string_view) { return lora::BaseFormat::kBf16; };
       }
       auto stack = std::make_unique<lora::LoraStack>(loras, lora::moss_dit_targets(), lo);
+      check_snapref(*stack);
       moss_dit::check_lora_merges(*stack, src.quant.get());  // before anything is released or loaded
       // The side branches live outside the arena: make room first when a held arena leaves too little free memory
       // (the arena is recreated at the plan's size below), and retry once if the allocation still fails.
@@ -1086,6 +1156,7 @@ Pipeline::Impl::CallModels Pipeline::Impl::setup_models(const Request& req, Resu
       m.lora_files_key = files;
       tm.lora_load_s += since(t0l);
     } else {
+      check_snapref(*m.lora_stack);
       bool changed = false;
       for (int i = 0; i < m.lora_stack->files(); ++i) {
         const float strength = loras[static_cast<std::size_t>(i)].strength;
@@ -1148,19 +1219,20 @@ Pipeline::Impl::CallModels Pipeline::Impl::setup_models(const Request& req, Resu
   return {&b, &src, &tes, &vs, ctl, merge_key};
 }
 
+// File stamps and placement identify the stack, but the weights and prefilled K/V also depend on exact strengths.
+static std::string lora_state_key(std::string files, const lora::LoraStack& stack) {
+  for (int i = 0; i < stack.files(); ++i) {
+    char strength[32];
+    std::snprintf(strength, sizeof(strength), "|%a", static_cast<double>(stack.strength(i)));
+    files += strength;
+  }
+  return files;
+}
+
 void Pipeline::Impl::switch_merges(const std::string& merge_key, Timings& tm) {
   Impl& m = *this;
   const auto t0m = Clock::now();
-  // The stack and its strengths name the merged bits: switching back to them later stores the DiT's kept copy.
-  std::string memo_key;
-  if (!merge_key.empty()) {
-    memo_key = merge_key;
-    for (int i = 0; i < m.lora_stack->files(); ++i) {
-      char strength[32];
-      std::snprintf(strength, sizeof(strength), "|%a", static_cast<double>(m.lora_stack->strength(i)));
-      memo_key += strength;
-    }
-  }
+  const auto memo_key = merge_key.empty() ? std::string{} : lora_state_key(merge_key, *m.lora_stack);
   try {
     if (m.dit->rebase_merges(merge_key.empty() ? nullptr : m.lora_stack.get(), memo_key)) m.dit_merge_key = merge_key;
   } catch (...) {
@@ -1611,6 +1683,7 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
         m.dit->set_step_cache(nullptr);       // a pass's step cache too (run_pass also clears it)
         m.dit->set_linear_input_hook({});     // and the call's calibration hook
         m.dit->set_references(nullptr);       // a pass's reference cache too (run_pass also clears it)
+        m.dit->set_snapref(nullptr);
       }
       if (m.vae) m.vae->set_cancel(nullptr);
     }
@@ -1708,18 +1781,52 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
   // Control images are encoded once per pass size (not without a sampling step).
   const bool ctl_encode = ctl != nullptr && !req.control.images.empty() && need_dit;
   // Reference images: encoded once per request (not without a sampling step), their keys and values once per pass.
-  const bool refs_on = req.references.enabled() && need_dit;
+  const bool refs_on = req.references.enabled() && need_dit && (req.snapref.adapter.empty() || req.snapref.enabled());
+  std::unique_ptr<moss_dit::SnapAdapter> snap_adapter;
+  if (req.snapref.enabled()) {
+    if (src.precision == planner::Precision::kNvfp4 || !m.options.time_embedding_file.empty() || !src.baked_edit.empty()) {
+      throw std::invalid_argument("SnapRef requires a BF16, INT8 or INT4 DiT without a replacement time embedding or baked edit adapter.");
+    }
+    snap_adapter = model_file_errors(req.snapref.adapter, [&] {
+      return std::make_unique<moss_dit::SnapAdapter>(req.snapref.adapter, req.snapref.mode, req.references.images.size());
+    });
+  }
   std::vector<ReferenceSize> ref_sizes;
   std::int64_t ref_tokens = 0;
   if (refs_on) {
     for (const auto& im : req.references.images) {
-      ref_sizes.push_back(reference_size(im->width, im->height, req.references.max_edge));
+      ref_sizes.push_back(snap_adapter ? snap_reference_size(im->width, im->height, req.references.max_edge)
+                                      : reference_size(im->width, im->height, req.references.max_edge));
       ref_tokens += std::int64_t{ref_sizes.back().width / 16} * (ref_sizes.back().height / 16);
     }
   }
   const bool need_encoder = img2img || hires || ctl_encode || refs_on;
   const EncoderSource* enc_src = need_encoder ? &m.encoder_source(b, tm.index_load_s) : nullptr;
   if (enc_src != nullptr) r.vae_encoder_source = util::path_utf8(enc_src->file);
+  std::string snap_key;
+  if (snap_adapter != nullptr) {
+    snap_key = snap_adapter->mode();
+    const auto append_file = [&](const std::filesystem::path& path) {
+      const auto key = file_key(path) + ":" + file_stamp(util::file_info(path));
+      snap_key += ":" + std::to_string(key.size()) + ":" + key;
+    };
+    append_file(req.snapref.adapter);
+    append_file(enc_src->file);
+    for (const auto& file : src.files) append_file(file);
+    // A side-branch-only stack has an empty merge_key but still changes the reference projections.
+    if (m.lora_stack) {
+      const auto key = lora_state_key(m.lora_files_key, *m.lora_stack);
+      snap_key += ":loras:" + std::to_string(key.size()) + ":" + key;
+    }
+    for (std::size_t i = 0; i < ref_sizes.size(); ++i) {
+      const auto& im = *req.references.images[i];
+      snap_key += ":" + std::to_string(im.width) + "x" + std::to_string(im.height) + "x" + std::to_string(im.channels) +
+                  ":" + std::to_string(ref_sizes[i].width) + "x" + std::to_string(ref_sizes[i].height) + ":" +
+                  std::to_string(xxh64(im.pixels.data(), im.pixels.size()));
+    }
+  }
+  const bool snap_cached = !snap_key.empty() && snap_key == m.snap_cache.key;
+  const bool encode_refs = refs_on && !snap_cached;
   r.height = H1;
   r.width = W1;
   r.steps_requested = req.steps;
@@ -1812,6 +1919,7 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
 
   // Exact stack need of the phases this request runs, and the plan.
   const std::vector<std::int64_t> row_lengths = denoise_row_lengths(sc, su, g, sp);
+  const bool snap_negative_keys = snap_adapter && g.do_cfg() && req.snapref.fidelity < 1.0f && sc != su;
   // The denoise phase of one pass at H x W (denoise_stack_bytes): the prompts' refined texts, the loop's buffers (P6b
   // step cache: its residual buffers sit below the forwards on the stack, for every distinct row of the loop) and the
   // forward for the loop's largest row set under this request's route and config.
@@ -1833,6 +1941,9 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
     d.from_image = from_image;
     d.ref_tokens = ref_tokens;
     d.ref_images = static_cast<int>(ref_sizes.size());
+    d.snap = snap_adapter.get();
+    d.snap_negative_keys = snap_negative_keys;
+    d.snap_cached = snap_cached;
     return denoise_stack_bytes(d, block_path, dit_call.config, route);
   };
   std::size_t denoise_need = 0;
@@ -1843,7 +1954,9 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
   std::size_t encode_need = 0;
   if (img2img || (ctl_encode && sched1.num_steps() > 0)) encode_need = encode_need_of(H1, W1);
   if (hires) encode_need = std::max(encode_need, encode_need_of(H2, W2));
-  for (const ReferenceSize& s : ref_sizes) encode_need = std::max(encode_need, encode_need_of(s.height, s.width));
+  if (encode_refs) {
+    for (const ReferenceSize& s : ref_sizes) encode_need = std::max(encode_need, encode_need_of(s.height, s.width));
+  }
   // The decodes that run: the hires fix's first pass (for the upscale) and the final one; the plan sizes the larger.
   int dec_h = 0, dec_w = 0;
   const auto consider_decode = [&](int H, int W) {
@@ -1874,7 +1987,7 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
   pc.rows_per_step = 1 + (g.do_cfg() ? 1 : 0) + (g.slg_scale > 0 && g.slg_layers.any() ? 1 : 0) + (g.vision_two_rows() ? 1 : 0);
   if (refs_on) {
     pc.reference_tokens = ref_tokens;
-    pc.reference_prefills = (sched1.num_steps() > 0 ? 1 : 0) + (hires && sched2.num_steps() > 0 ? 1 : 0);
+    if (encode_refs) pc.reference_prefills = (sched1.num_steps() > 0 ? 1 : 0) + (hires && sched2.num_steps() > 0 ? 1 : 0);
   }
   pc.te_lengths = te_lengths;
   if (!vision_images.empty() && !te_lengths.empty()) {
@@ -1882,7 +1995,7 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
                       qwen35_text::TextEncoder::vision_workspace_bytes(te_lengths);
   }
   pc.need_dit = need_dit;
-  pc.encoder = enc_src;
+  pc.encoder = img2img || hires || ctl_encode || encode_refs ? enc_src : nullptr;
   pc.decode_height = dec_h;
   pc.decode_width = dec_w;
   pc.denoise = std::max({denoise_need, encode_need, first_decode_need});
@@ -1905,6 +2018,13 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
   for (const ReferenceSize& s : ref_sizes) pc.host_buffers += latent_bytes_of(s.height, s.width) + image_bytes_of(s.height, s.width);
   // Throws planner::BudgetError before any heavy work.
   const Impl::Planned planned = m.plan_call(models, pc, block_path, r);
+  constexpr std::size_t kMaxSnapCacheBytes = std::size_t{256} << 20;
+  const auto raw_snap_bytes = moss_dit::MossDit::reference_cache_bytes(snap_adapter ? ref_tokens : 0);
+  const auto host_available = planner::host_available_bytes();
+  const bool keep_snap_cache = snap_adapter != nullptr && m.options.mode != planner::Mode::kMinMemory &&
+                               raw_snap_bytes <= kMaxSnapCacheBytes && host_available >= raw_snap_bytes &&
+                               r.plan.host_private_bytes <= r.plan.host_limit_bytes &&
+                               raw_snap_bytes <= r.plan.host_limit_bytes - r.plan.host_private_bytes;
   const bool kept = planned.kept, drop_resident = planned.drop_resident;
   m.explain_models(src, r);
   if (!need_dit) r.plan.explanation += "\nNo sampling step (denoise strength 0): the DiT is neither planned nor loaded.";
@@ -1930,6 +2050,10 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
     r.references.sizes = ref_sizes;
     r.references.tokens = ref_tokens;
     r.references.cache_bytes = moss_dit::MossDit::reference_cache_bytes(ref_tokens);
+    if (snap_adapter) {
+      r.references.snapref_bank = snap_adapter->mode();
+      r.references.cache_bytes = moss_dit::SnapRef::cache_bytes(ref_tokens, snap_negative_keys);
+    }
     std::string sizes;
     for (const ReferenceSize& s : ref_sizes) sizes += (sizes.empty() ? "" : ", ") + std::to_string(s.width) + "x" + std::to_string(s.height);
     char cache[32];
@@ -1937,11 +2061,13 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
     r.plan.explanation += "\nReferences: " + std::to_string(ref_sizes.size()) + " image" + (ref_sizes.size() > 1 ? "s" : "") +
                           " (" + sizes + ", max edge " + std::to_string(req.references.max_edge) + "), " +
                           std::to_string(ref_tokens) + " tokens: their keys and values (" + cache +
-                          ") computed once per pass, every row attending to them; VAE encoder from " +
+                          (snap_adapter ? (snap_cached ? ") reused from the host cache; SnapRef " : ") prefilled independently; SnapRef ") + r.references.snapref_bank +
+                                          " uses independent reference attention on image tokens; VAE encoder from "
+                                        : ") computed once per pass, every row attending to them; VAE encoder from ") +
                           r.vae_encoder_source + ".";
     bool edit_adapter = !src.baked_edit.empty();  // a DiT file with an edit adapter baked in (quantize --lora)
     for (const lora::FileReport& f : r.loras) edit_adapter = edit_adapter || f.format == "moss-edit-lora";
-    if (!edit_adapter) {
+    if (!edit_adapter && !snap_adapter) {
       r.reference_warnings.push_back("reference images without a moss-edit-lora adapter: the base model was not trained "
                                      "to use them");
     }
@@ -2137,11 +2263,12 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
   }
   // Reference images: sized and encoded once (their latents serve every pass), before the DiT load as img2img's.
   std::vector<std::vector<float>> ref_lat;
-  if (refs_on) {
+  if (encode_refs) {
     const auto te = Clock::now();
-    for (const auto& im : req.references.images) {
+    for (std::size_t i = 0; i < req.references.images.size(); ++i) {
+      const Image& im = *req.references.images[i];
       const auto ti = Clock::now();
-      const Image px = reference_pixels(*im, req.references.max_edge);
+      const Image px = snap_adapter ? snap_reference_pixels(im, ref_sizes[i]) : reference_pixels(im, req.references.max_edge);
       tm.image_ops_s += since(ti);
       PassReport enc;
       ref_lat.push_back(m.encode_image(*enc_src, px, enc, tm));
@@ -2235,22 +2362,55 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
     struct ReferenceReset {
       moss_dit::MossDit* dit = nullptr;
       ~ReferenceReset() {
-        if (dit != nullptr) dit->set_references(nullptr);
+        if (dit != nullptr) {
+          dit->set_references(nullptr);
+          dit->set_snapref(nullptr);
+        }
       }
     } reference_reset;
     moss_dit::RefKv ref_kv;
-    if (!ref_lat.empty()) {
+    std::optional<moss_dit::SnapRef> snap;
+    if (refs_on) {
       ref_kv.kv = m.arena->alloc_tensor(DType::kBF16, {moss_dit::kLayers, ref_tokens, 2 * moss_dit::kDim});
       const auto tp = Clock::now();
+      double prefill_elapsed = 0.0;
       try {
-        runtime::StackScope upload(*m.arena);
-        std::vector<Tensor> lat;
-        for (std::size_t i = 0; i < ref_lat.size(); ++i) {
-          lat.push_back(m.arena->alloc_tensor(DType::kF32, {moss_dit::kLatentChannels, ref_sizes[i].height / 16,
-                                                            ref_sizes[i].width / 16}));
-          MI_CUDA_CHECK(cudaMemcpyAsync(lat.back().data, ref_lat[i].data(), lat.back().nbytes(), cudaMemcpyHostToDevice, stream));
+        if (snap_adapter && snap_key == m.snap_cache.key) {
+          MI_CUDA_CHECK(cudaMemcpyAsync(ref_kv.kv.data, m.snap_cache.kv.data(), ref_kv.kv.nbytes(), cudaMemcpyHostToDevice, stream));
+          ++r.references.cache_hits;
+        } else {
+          runtime::StackScope upload(*m.arena);
+          std::vector<Tensor> lat;
+          for (std::size_t i = 0; i < ref_lat.size(); ++i) {
+            lat.push_back(m.arena->alloc_tensor(DType::kF32, {moss_dit::kLatentChannels, ref_sizes[i].height / 16,
+                                                              ref_sizes[i].width / 16}));
+            MI_CUDA_CHECK(cudaMemcpyAsync(lat.back().data, ref_lat[i].data(), lat.back().nbytes(), cudaMemcpyHostToDevice, stream));
+          }
+          m.dit->prefill_references(lat, ref_kv, stream, snap_adapter.get());
+          MI_CUDA_CHECK(cudaStreamSynchronize(stream));
+          prefill_elapsed = since(tp);
+          ++r.references.prefills;
+          if (keep_snap_cache) {
+            m.snap_cache = {};
+            std::vector<std::uint16_t> host;
+            try {
+              host.resize(static_cast<std::size_t>(ref_kv.kv.numel()));
+            } catch (const std::bad_alloc&) {
+              // A cache miss is still usable if the optional host allocation fails.
+            }
+            if (!host.empty()) {
+              MI_CUDA_CHECK(cudaMemcpyAsync(host.data(), ref_kv.kv.data, ref_kv.kv.nbytes(), cudaMemcpyDeviceToHost, stream));
+              MI_CUDA_CHECK(cudaStreamSynchronize(stream));
+              m.snap_cache = {snap_key, std::move(host)};
+            }
+          }
         }
-        m.dit->prefill_references(lat, ref_kv, stream);
+        if (snap_adapter) {
+          snap.emplace(*snap_adapter);
+          snap->strength = req.snapref.strength;
+          snap->fidelity = req.snapref.fidelity;
+          snap->prepare(*m.arena, ref_kv, static_cast<int>(sc), static_cast<int>(su), snap_negative_keys, control.cancel, stream);
+        }
         MI_CUDA_CHECK(cudaStreamSynchronize(stream));
       } catch (const moss_dit::Cancelled&) {
         // Before the pass's first step: its starting latents (at this pass's size), as a cancel inside a step leaves them.
@@ -2261,10 +2421,14 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
         MI_CUDA_CHECK(cudaMemcpyAsync(r.latents.data(), latents.data, latents.nbytes(), cudaMemcpyDeviceToHost, stream));
         MI_CUDA_CHECK(cudaStreamSynchronize(stream));
         return false;
+      } catch (...) {
+        if (snap) cudaStreamSynchronize(stream);
+        throw;
       }
-      tm.reference_prefill_s += since(tp);
-      ++r.references.prefills;
-      m.dit->set_references(&ref_kv);
+      tm.reference_prefill_s += prefill_elapsed;
+      if (snap) tm.snapref_setup_s += std::max(0.0, since(tp) - prefill_elapsed);
+      if (snap) m.dit->set_snapref(&*snap);
+      else m.dit->set_references(&ref_kv);
       reference_reset.dit = m.dit.get();
     }
 

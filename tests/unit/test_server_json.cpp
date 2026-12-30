@@ -3,6 +3,7 @@
 // UTF-8 lead byte. Numbers: under a comma-decimal C++ locale, and a comma-decimal C locale where the system has one.
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <clocale>
 #include <cmath>
 #include <cstdio>
@@ -210,7 +211,7 @@ TEST(ServerJson, HelloValuesAreTheTables) {
     ASSERT_EQ(listed.size(), std::size(table));
     for (std::size_t i = 0; i < listed.size(); ++i) EXPECT_EQ(listed[i], table[i].name);
   };
-  ASSERT_EQ(std::size(s::kValueTables), 17u);
+  ASSERT_EQ(std::size(s::kValueTables), 18u);
   for (const s::ValueTable& t : s::kValueTables) {
     SCOPED_TRACE(t.param);
     if (t.param == "mode") same(t.names, s::kModeNames);
@@ -227,6 +228,7 @@ TEST(ServerJson, HelloValuesAreTheTables) {
     else if (t.param == "mask_encoding") same(t.names, s::kMaskEncodingNames);
     else if (t.param == "step_cache") same(t.names, s::kStepCacheNames);
     else if (t.param == "lora_placement") same(t.names, s::kLoraPlacementNames);
+    else if (t.param == "snapref.mode") EXPECT_TRUE(std::ranges::equal(t.names, s::kSnapRefModes));
     else if (t.param == "guidance") same(t.names, s::kGuidanceNames);
     else if (t.param == "output") same(t.names, s::kStepOutputNames);
     else if (t.param == "dtype") same(t.names, s::kDtypeNames);

@@ -416,7 +416,7 @@ int strength_start_step(int num_steps, double strength) {
 }
 
 Image decode_image(std::span<const std::uint8_t> file, int channels) {
-  if (channels != 1 && channels != 3) throw std::invalid_argument("decode_image: channels must be 1 or 3");
+  if (channels != 1 && channels != 3 && channels != 4) throw std::invalid_argument("decode_image: channels must be 1, 3 or 4");
   if (file.size() > kMaxImageFileBytes) {
     throw ImageFormatError("image file larger than " + std::to_string(kMaxImageFileBytes >> 20) + " MiB");
   }
@@ -432,14 +432,16 @@ Image decode_image(std::span<const std::uint8_t> file, int channels) {
                              " megapixels");
   }
   int dw = 0, dh = 0;
-  const std::unique_ptr<stbi_uc, void (*)(void*)> px(stbi_load_from_memory(file.data(), size, &dw, &dh, &n, 3), stbi_image_free);
+  const int decoded_channels = channels == 4 ? 4 : 3;
+  const std::unique_ptr<stbi_uc, void (*)(void*)> px(
+      stbi_load_from_memory(file.data(), size, &dw, &dh, &n, decoded_channels), stbi_image_free);
   if (px == nullptr) throw ImageFormatError(std::string("cannot decode the image (PNG or JPEG expected): ") + stbi_failure_reason());
   if (dw != w || dh != h) throw ImageFormatError("image decode: the size changed between the header and the pixels");
   Image rgb;
   rgb.width = w;
   rgb.height = h;
-  rgb.channels = 3;
-  rgb.pixels.assign(px.get(), px.get() + static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 3);
+  rgb.channels = decoded_channels;
+  rgb.pixels.assign(px.get(), px.get() + static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * decoded_channels);
   const int orientation = jpeg_orientation(file);
   if (orientation != 1) rgb = apply_orientation(rgb, orientation);
   if (channels == 1) return to_grayscale(rgb);

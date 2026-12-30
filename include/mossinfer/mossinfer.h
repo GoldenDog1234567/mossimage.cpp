@@ -167,6 +167,10 @@ MOSSINFER_API const char* mi_last_error_message(void);
 #define MI_CAP_VISION_GUIDANCE 0x400000u
 /* Near-lossless 2-level FP16 acceleration for bf16 DiT block GEMMs (mi_engine_params.bf16_fast, tier high). */
 #define MI_CAP_BF16_FAST 0x800000u
+/* SnapRef Moss TA adapters (mi_gen_params.snapref_*): the adapter reads the reference images with its own attention. A
+ * SnapRef request needs reference_images and supports runtime LoRAs, except edit adapters. Control and vision
+ * references are incompatible with SnapRef. */
+#define MI_CAP_SNAPREF 0x2000000u
 
 /* Bit set of MI_CAP_* features this build implements. */
 MOSSINFER_API uint32_t mi_capabilities(void);
@@ -470,9 +474,9 @@ typedef enum mi_lora_placement {
   MI_LORA_PLACEMENT_MAX_ENUM = 0x7fffffff
 } mi_lora_placement;
 
-/* One reference image of an edit adapter (MI_CAP_REFERENCE_IMAGES). A fixed 24-byte layout without struct_size. The
- * image comes as pixels (1, 3 or 4 channels: converted like PIL convert("RGB"), alpha dropped) or as a PNG / JPEG file
- * (read as RGB, EXIF orientation applied), exactly one of the two. */
+/* One reference image of an edit or SnapRef adapter (MI_CAP_REFERENCE_IMAGES). A fixed 24-byte layout without
+ * struct_size. The image comes as pixels (1, 3 or 4 channels) or as a PNG / JPEG file, exactly one of the two.
+ * JPEG EXIF orientation is applied. Edit references are converted to RGB; SnapRef retains alpha. */
 typedef struct mi_reference_image {
   const mi_image* image;  /* NULL = use image_path */
   const char* image_path; /* UTF-8; NULL or "" = use image */
@@ -687,12 +691,28 @@ typedef struct mi_gen_params {
    * images. */
   double vision_start;
   double vision_stop;
+  /* Fields after the 464-byte layout (2.4, MI_CAP_SNAPREF). A SnapRef Moss TA adapter (safetensors) that reads the
+   * request's reference_images with independent attention instead of the edit adapter's path. It needs at least one
+   * reference image; at most four, each fit within reference_max_edge. An active adapter cannot be combined with runtime
+   * LoRAs, baked edit adapters, Control, vision references, a replacement time embedding or a separate SLG row.
+   * uncond_skip_layers remains available. The file must exist. NULL or "" = none. */
+  const char* snapref_adapter;
+  /* The adapter's bank: "auto" (default: the adapter's own, "style" for a v4 style arm), "character", "style" or the
+   * embedded "multi" (at least two reference images). A bank the file does not carry fails mi_generate() with
+   * MI_ERR_MODEL. NULL or "" = "auto". */
+  const char* snapref_mode;
+  /* The adapter's strength: finite and >= 0. Default 1 (as trained); 0 turns the adapter off (with nothing reading the
+   * references, the request plans as if they were not there). */
+  double snapref_strength;
+  /* [0, 1]: the share of the adapter applied to the positive CFG row only (1, the default) versus both rows (0). */
+  double snapref_fidelity;
 } mi_gen_params;
 
 /* Fills the first `struct_size` bytes of `params` with the defaults. struct_size is sizeof(mi_gen_params) of the
- * caller's header: 376, 320 (the 1.0.0 header), 240 (an earlier 0.2.0 header), or 168 for a program built against
- * the 0.1.0 header (whose generations then keep the 0.1.0 behaviour: save_metadata and include_prompts are 0). The
- * fields after an older size keep their defaults (for 320 bytes: no control adapter, accelerators off).
+ * caller's header: 496 (2.4, with snapref_adapter .. snapref_fidelity), 464 (2.3), 448, 408, 376, 320 (the 1.0.0
+ * header), 240 (an earlier 0.2.0 header), or 168 for a program built against the 0.1.0 header (whose generations then
+ * keep the 0.1.0 behaviour: save_metadata and include_prompts are 0). The fields after an older size keep their
+ * defaults (for 320 bytes: no control adapter, accelerators off).
  *
  * Unset markers. At 376 and 320 bytes, init leaves the context-dependent fields unset, and each resolves when the
  * request is checked:
@@ -706,9 +726,9 @@ typedef struct mi_gen_params {
  * The older sizes keep their init values: steps 50 and cfg 3.0 (168 and 240 bytes; a strength there resolves to 1.0:
  * they cannot carry an init image). */
 MOSSINFER_API mi_status mi_gen_params_init(mi_gen_params* params, size_t struct_size);
-/* Checks `params` the way mi_generate() does, without an engine or GPU: the existence of the LoRA, dataspace and
- * control adapter files, the image inputs (control images included) and the distill bundle (opened, its dataspace
- * file read) included. Image inputs are checked (sizes, channels, file existence and size) but neither copied nor
+/* Checks `params` the way mi_generate() does, without an engine or GPU: the existence of the LoRA, dataspace, control
+ * adapter and SnapRef adapter files, the image inputs (control images included) and the distill bundle (opened, its
+ * dataspace file read) included. Image inputs are checked (sizes, channels, file existence and size) but neither copied nor
  * decoded. Left to mi_generate(): the match of a distill bundle's time embedding with the engine's, and the control
  * adapter's format and kinds. MI_ERR_INVALID_ARGUMENT names the problem; a malformed distill bundle or dataspace file
  * is MI_ERR_MODEL. It checks a generation's request, which needs a prompt: to check a mi_engine_preload() request

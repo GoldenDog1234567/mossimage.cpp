@@ -54,6 +54,20 @@ They run on all three surfaces: `mi_gen_params` (`MI_CAP_CONTROL`, `MI_CAP_ACCEL
 - **Lossy accelerators**, off by default: CFG truncation (`--cfg-truncation X`, 0 to 1, default 1 = off) drops the negative branch from step X · steps on; the step cache (`--step-cache fbcache`, default `off`) reuses DiT blocks 1..41 from the last full call while block 0's output changed by less than the threshold (`--step-cache-threshold`; default 0.02 on the base model and 0.03 on the SFT model and its derived files, and the report's `accelerators.step_cache_threshold` and `step_cache_threshold_source` say which ran). Both change the image; the tier is resolved as if they were off. The step cache's gain depends on the model, precision, step count and size: on an RTX 5090 at 1024², 50 steps, threshold 0.03 reused 27–30 % of the DiT calls with bf16 and INT8, and none with INT4 Turbo (its own rounding noise keeps block 0's change above the threshold; the report warns when the cache never engaged).
 - The report records them in `control` and `accelerators`, and `dit_stream.steps[i].cached` marks the steps that reused the cache. The server adds a `done.warnings` line for the accelerators.
 
+### SnapRef Moss
+
+- **[SnapRef Moss](https://github.com/ArcAnima/SnapRef):** pass a TA adapter with `--snapref` and up to four PNG/JPEG images with repeated `--reference` flags. `--snapref-mode auto` follows the adapter (`style` for v4); `character`, `style` and the embedded `multi` bank are selectable explicitly. `multi` needs at least two references. `--snapref-strength` defaults to 1 (0 disables the adapter), and `--snapref-fidelity` defaults to 1 (positive CFG row only). Each image is encoded independently; SnapRef reads image tokens through its own reference attention. In `balanced` and `max_speed`, the pipeline can retain one unrotated K/V bank (up to 256 MiB within the host budget) across calls, including CLI `--then-prompt` runs. A hit skips reference encoding and prefill even if the prompt changes. The JSON report gives cache hits and setup time. The CLI uses equal reference weights and the full image; automatic background removal, masks and mixed character/style banks are not exposed.
+
+For example, with an INT4 DiT, a compatible FLUX.2 VAE in the bundle or supplied with `--vae`:
+
+```sh
+moss-infer generate --model /models/MOSS-Image --tier turbo --dit /models/moss-int4.safetensors \
+  --snapref /models/snapref_moss_v4_fp8.safetensors --snapref-mode character \
+  --reference subject.png --reference-max-edge 256 --prompt "A portrait in natural daylight" -o portrait.png
+```
+
+SnapRef runs with BF16, INT8 and INT4 DiTs. Add ordinary runtime LoRAs with `--lora` (server: `loras`); they apply to both reference prefill and denoising. The usual LoRA placement limits apply: on pre-Ampere GPUs use `high` (INT8 ConvRot) or `reference` (BF16) for this combination. SnapRef cannot be combined with edit adapters, Control, vision references, a replacement time embedding or a separate SLG row. The negative-row `--skip-layers` setting remains available.
+
 ### Planned: integrate now, enabled later
 
 These are designed and partly built. The launcher can prepare for them now (see [Preparing for planned features](#preparing-for-planned-features)).
@@ -535,6 +549,7 @@ Features are announced by a capability bit. Check `mi_capabilities()`, or `capab
 | Text-encoder pinning | `MI_CAP_TE_HOST_PIN` (0x8000) | `"te_host_pin"` | set | `te_host_pin` |
 | File inspection | `MI_CAP_INSPECT` (0x20000) | `"inspect"` | set | `mi_inspect_file()` / `inspect` |
 | Two-level FP16 | `MI_CAP_BF16_FAST` (0x800000) | `"bf16_fast"` | set | `bf16_fast` (sm_80+) |
+| SnapRef | `MI_CAP_SNAPREF` (0x2000000) | `"snapref"` | set | `snapref_adapter` / `snapref` |
 
 Future features will arrive the same way: **new trailing struct fields, new enum values and new capability bits** in the C API, and **new optional parameters** for the server. Leaving them unset keeps today's behaviour. A program built against an older header keeps working with a newer library, because the library accepts every older struct size (see [Versioning](#versioning)).
 

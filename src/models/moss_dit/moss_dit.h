@@ -77,6 +77,9 @@
 
 namespace mi::moss_dit {
 
+struct SnapRef;
+class SnapAdapter;
+
 inline constexpr int kDim = 3072;
 inline constexpr int kHeads = 24;
 inline constexpr int kHeadDim = 128;
@@ -100,6 +103,7 @@ struct Row {
   Tensor text;  // refined text tokens from encode_text(): CUDA bf16 [S, kDim], S >= 1
   SkipSet skip;
   int latent = 0;  // the row's latent in a batched forward's [L, 128, h, w] (0 for a single latent)
+  bool negative = false;
 };
 
 // Debug/parity hook, called after every block with the residual stream of all rows: CUDA bf16
@@ -176,6 +180,7 @@ struct ComputeConfig {
   bool nvfp4_lora_ffn = false;
   std::int64_t nvfp4_delta_cols = 0;
   bool fp16_2lvl = false;  // near-lossless 2-level FP16 acceleration for bf16 block GEMMs (sm_80+)
+  std::int64_t lora_up_rank = 0;  // widest active up_gate B to unpermute for SnapRef prefill
   bool operator==(const ComputeConfig&) const = default;
 };
 
@@ -366,7 +371,7 @@ class MossDit {
   // Stack bytes prefill_references needs for R reference tokens with block path `path`, compute config `config` and
   // `route` (nullptr: a fresh snapshot), and on this model as it is set up now (with the streaming pass's block buffers).
   static std::size_t prefill_workspace_bytes(std::int64_t ref_tokens, BlockPath path, const ComputeConfig& config,
-                                             const FusedRouteSnapshot* route);
+                                             const FusedRouteSnapshot* route, int snap_images = 0);
   std::size_t prefill_stack_bytes(std::int64_t ref_tokens) const;
   // The reference prefill (ComfyUI MOSSImage.preprocess_refs): latents[i] CUDA fp32 [kLatentChannels, h_i, w_i]
   // contiguous (the normalized latents the DiT embeds, as img2img's z0), concatenated into one sequence of
@@ -375,7 +380,8 @@ class MossDit {
   // block path the forwards run (LoRA side branches, attention mode, streaming alike); every block's k and v rows go
   // to out.kv ([kLayers, R, 2 kDim]), and block kLayers - 1 ends after them. Throws std::invalid_argument for bad
   // shapes (before any work), Cancelled like forward(), std::logic_error with a linear-input hook.
-  void prefill_references(std::span<const Tensor> latents, const RefKv& out, cudaStream_t stream);
+  void prefill_references(std::span<const Tensor> latents, const RefKv& out, cudaStream_t stream,
+                          const SnapAdapter* snap = nullptr);
   // Every following forward attends to `refs` (nullptr: none, the forward bit-identical to never setting one): a row's
   // queries see its own tokens and every reference key; the reference tokens themselves are not in the rows, and each
   // block's run reads its cached keys and values through two slots of its qkv buffer (BlockRun::slot_rows). A forward
@@ -385,6 +391,7 @@ class MossDit {
   // 1 <= R <= kMaxReferenceTokens.
   void set_references(const RefKv* refs);
   const RefKv* references() const { return refs_; }
+  void set_snapref(const SnapRef* refs) { snapref_ = refs; }
 
   // Pins the fused route of every following forward (a request's snapshot, which sized its workspace); nullopt: each
   // forward takes its own snapshot (the default).
@@ -423,7 +430,8 @@ class MossDit {
   // Time embedding and modulation of one step (P:232-241), shared by all rows: mod CUDA bf16 [6*kDim]
   // (shift_a, scale_a, gate_a, shift_f, scale_f, gate_f), head CUDA bf16 [2*kDim] (shift, scale).
   // forward() calls it; public for parity tests.
-  void time_modulation(float timestep, const Tensor& mod, const Tensor& head, cudaStream_t stream);
+  void time_modulation(float timestep, const Tensor& mod, const Tensor& head, cudaStream_t stream,
+                       const Tensor& role = {});
 
   // Distilled checkpoints (P6 step 41, distill.h): replaces the step embedder and the two modulation biases by `te`
   // (nullptr: the loaded weights again, bit-identical to before). With a replacement, time_modulation computes in fp32
@@ -443,8 +451,8 @@ class MossDit {
   // The same for compute config `config`, under `route` (nullptr: a fresh snapshot) as a pinned request route, and with
   // ref_tokens reference keys (set_references; 0: none).
   static std::size_t workspace_bytes(std::int64_t height, std::int64_t width, std::span<const std::int64_t> text_lengths,
-                                     BlockPath path, const ComputeConfig& config, const FusedRouteSnapshot* route,
-                                     std::int64_t ref_tokens = 0);
+                                      BlockPath path, const ComputeConfig& config, const FusedRouteSnapshot* route,
+                                      std::int64_t ref_tokens = 0, int snap_rank = 0);
   // Stack bytes the next forward() over a latent grid of height x width and these rows' text lengths takes on this
   // model as it is set up now (block path, compute config with the active LoRA sites, pinned or fresh route, the
   // streaming pass's block buffers): what a caller compares with the stack it reserved before a forward at a size it
@@ -497,6 +505,7 @@ class MossDit {
   const lora::SideBranches* lora_ = nullptr;
   const InputExtension* input_ext_ = nullptr;
   const RefKv* refs_ = nullptr;
+  const SnapRef* snapref_ = nullptr;
   // Runtime-LoRA merges: the pristine weights of the merged modules and where each module's merged weights live.
   struct MergeTarget {
     Tensor w, bias, scale;  // bias / scale empty when absent / bf16

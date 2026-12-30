@@ -117,6 +117,9 @@ inline constexpr Name<mi_step_cache> kStepCacheNames[] = {
     {"fbcache", MI_STEP_CACHE_FBCACHE},
 };
 
+// generate's `snapref.mode` (mi_gen_params.snapref_mode, a string: the adapter's bank).
+inline constexpr std::string_view kSnapRefModes[] = {"auto", "character", "style", "multi"};
+
 // lora::placement_name()'s spellings.
 inline constexpr Name<mi_lora_placement> kLoraPlacementNames[] = {
     {"default", MI_LORA_PLACEMENT_DEFAULT},
@@ -172,7 +175,7 @@ inline constexpr auto kDtypes = names_of(kDtypeNames);
 }  // namespace detail
 
 // The parameter each table validates, for hello's "values": load's (mode .. te_host_pin), then generate's and
-// preload's (sampler .. lora_placement), then the component methods' (run_begin's guidance and output,
+// preload's (sampler .. snapref.mode), then the component methods' (run_begin's guidance and output,
 // conditioning_import's dtype).
 struct ValueTable {
   std::string_view param;
@@ -193,6 +196,7 @@ inline constexpr ValueTable kValueTables[] = {
     {"mask_encoding", detail::kMaskEncodings},
     {"step_cache", detail::kStepCaches},
     {"lora_placement", detail::kLoraPlacements},
+    {"snapref.mode", kSnapRefModes},
     {"guidance", detail::kGuidances},
     {"output", detail::kStepOutputs},
     {"dtype", detail::kDtypes},

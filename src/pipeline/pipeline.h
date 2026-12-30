@@ -196,6 +196,15 @@ struct Request {
     bool enabled() const { return !images.empty(); }
   } references;
 
+  // SnapRef Moss TA uses the same reference image inputs, with its own image-only attention.
+  struct SnapReference {
+    std::filesystem::path adapter;
+    std::string mode = "auto";
+    float strength = 1.0f;
+    float fidelity = 1.0f;
+    bool enabled() const { return !adapter.empty() && strength != 0.0f; }
+  } snapref;
+
   // Vision references (MI_CAP_VISION_REFERENCES): images the text encoder's vision tower puts at the start of the
   // prompt (models/qwen35_vision), each resized to fit max_pixels (Lanczos, sides on the 32-px grid). The negative
   // prompt gets them too only with in_negative. Needs a text encoder file that carries the tower. Empty: none.
@@ -353,6 +362,7 @@ struct Timings {
   // and every pass's prefill (before its first step; not in denoise_s or step_s).
   double reference_encode_s = 0;
   double reference_prefill_s = 0;
+  double snapref_setup_s = 0;
   double total_s = 0;
   std::vector<double> step_s;  // every sampling step, both passes of a hires fix
 };
@@ -509,6 +519,8 @@ struct Result {
     std::size_t cache_bytes = 0;
     int prefills = 0;
     std::string encode_schedule;
+    std::string snapref_bank;
+    int cache_hits = 0;
   } references;
   std::vector<std::string> reference_warnings;
   DitStreamStats dit_stream;
