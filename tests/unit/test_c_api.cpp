@@ -98,7 +98,7 @@ TEST(CApi, VersionAndAbi) {
                                   MI_CAP_ACCEL | MI_CAP_PRELOAD | MI_CAP_RELEASE |
                                   MI_CAP_TE_HOST_PIN | MI_CAP_PROGRESS_FRACTION | MI_CAP_INSPECT | MI_CAP_COMPONENTS |
                                   MI_CAP_REFERENCE_IMAGES | MI_CAP_CHECK | MI_CAP_VISION_REFERENCES | MI_CAP_VISION_GUIDANCE |
-                                  MI_CAP_BF16_FAST | MI_CAP_SNAPREF);
+                                  MI_CAP_BF16_FAST | MI_CAP_MINI_ENCODER | MI_CAP_SNAPREF);
   EXPECT_EQ(mi_capabilities() & MI_CAP_COMFYUI_MODELS, 0u);
   EXPECT_EQ(MI_CAP_PREVIEW | MI_CAP_COMFYUI_MODELS | MI_CAP_MODEL_FILES | MI_CAP_LORA | MI_CAP_TIERS | MI_CAP_SAMPLERS, 0x3fu);
   EXPECT_EQ(MI_CAP_IMAGE_INPUT, 0x40u);
@@ -117,6 +117,7 @@ TEST(CApi, VersionAndAbi) {
   EXPECT_EQ(MI_CAP_CHECK, 0x100000u);
   EXPECT_EQ(MI_CAP_VISION_REFERENCES, 0x200000u);
   EXPECT_EQ(MI_CAP_BF16_FAST, 0x800000u);
+  EXPECT_EQ(MI_CAP_MINI_ENCODER, 0x1000000u);
   EXPECT_EQ(MI_CAP_SNAPREF, 0x2000000u);
   EXPECT_STREQ(mi_status_string(MI_OK), "MI_OK");
   EXPECT_STREQ(mi_status_string(MI_CANCELLED), "MI_CANCELLED");
@@ -421,7 +422,7 @@ TEST(CApi, OldStructSizes) {
   EXPECT_NE(last_error().find("_reserved2"), std::string::npos) << last_error();
   for (const std::size_t bad : {kEngine01 - 8, kEngine01 + 8, sizeof e + 8}) {
     EXPECT_EQ(mi_engine_params_init(&e, bad), MI_ERR_ABI_MISMATCH) << bad;
-    EXPECT_NE(last_error().find("80, 120, 136, 160 or 168"), std::string::npos) << last_error();
+    EXPECT_NE(last_error().find("80, 120, 136, 160, 168 or 176"), std::string::npos) << last_error();
   }
 }
 
@@ -1878,8 +1879,9 @@ TEST(CApi, ReferenceImages) {
   EXPECT_EQ(mi_gen_params_validate(&hires_steps), MI_OK) << last_error();  // the hires pass samples
 }
 
-// SnapRef mapping, compatibility checks and the previous generation layout.
-TEST(CApi, SnapRef) {
+// SnapRef (MI_CAP_SNAPREF) and the Mini Encoder projection (MI_CAP_MINI_ENCODER): the fields mapped into
+// pipeline::Request / PipelineOptions and their checks, none of which needs a GPU. Their contents are read by the job.
+TEST(CApi, SnapRefAndMiniEncoder) {
   mi::testing::TempDir dir("c_api_snapref");
   const std::string adapter = mi::util::path_utf8(dir.path() / "snapref.safetensors");
   std::ofstream(dir.path() / "snapref.safetensors") << "not read before mi_generate()";
@@ -1962,6 +1964,44 @@ TEST(CApi, SnapRef) {
   EXPECT_EQ(reinterpret_cast<const unsigned char*>(&old)[old.struct_size], 0x5a);
   old.prompt = "a detective";
   EXPECT_EQ(mi_gen_params_validate(&old), MI_OK) << last_error();
+
+  // The Mini Encoder projection: an engine component file, checked like the others.
+  mi_engine_params e = engine_defaults();
+  EXPECT_EQ(e.mini_encoder_projection, nullptr);
+  EXPECT_EQ(e.bf16_fast, 0);
+  e.bf16_fast = 1;
+  e.mini_encoder_projection = projection.c_str();
+  EXPECT_THROW(mi::api::to_options(e), std::invalid_argument);  // a projection needs a student
+  e.text_encoder_file = adapter.c_str();  // existing file; its contents aren't opened here
+  const mi::pipeline::PipelineOptions o = mi::api::to_options(e);
+  EXPECT_TRUE(o.bf16_fast);
+  EXPECT_EQ(mi::util::path_utf8(o.mini_encoder_projection), projection);
+  e.mini_encoder_projection = nullptr;
+  EXPECT_TRUE(mi::api::to_options(e).mini_encoder_projection.empty());
+  e.mini_encoder_projection = missing.c_str();
+  EXPECT_THROW(mi::api::to_options(e), std::invalid_argument);
+
+  // The 2.3 and upstream 2.4 headers end before the projection pointer. The latter includes bf16_fast and padding.
+  mi_engine* engine = nullptr;
+  for (const std::size_t size : {160u, 168u}) {
+    std::memset(&e, 0x5a, sizeof e);
+    ASSERT_EQ(mi_engine_params_init(&e, size), MI_OK) << last_error();
+    EXPECT_EQ(e.struct_size, size);
+    for (std::size_t i = size; i < sizeof e; ++i) ASSERT_EQ(reinterpret_cast<const unsigned char*>(&e)[i], 0x5a);
+    if (size == 168) {
+      EXPECT_EQ(e.bf16_fast, 0);
+      EXPECT_EQ(e._reserved3, 0);
+      e.bf16_fast = 1;
+    }
+    e.model_path = missing.c_str();
+    EXPECT_EQ(mi_engine_create(&e, &engine), MI_ERR_INVALID_ARGUMENT) << last_error();
+    EXPECT_EQ(engine, nullptr);
+    EXPECT_NE(last_error().find("not found"), std::string::npos) << last_error();
+  }
+  e._reserved3 = 1;
+  EXPECT_EQ(mi_engine_create(&e, &engine), MI_ERR_INVALID_ARGUMENT) << last_error();
+  EXPECT_EQ(engine, nullptr);
+  EXPECT_NE(last_error().find("mi_engine_params._reserved3"), std::string::npos) << last_error();
 }
 
 TEST(CApi, ControlAndAccelerators) {
@@ -2415,12 +2455,13 @@ TEST(CApi, EngineParams110Fields) {
   EXPECT_EQ(mi_engine_create(&old, &engine), MI_ERR_INVALID_ARGUMENT);
   EXPECT_NE(last_error().find("not found"), std::string::npos) << last_error();
   old.model_path = bundle.c_str();
+  old.mini_encoder_projection = nullptr;
   old.struct_size = sizeof old;  // the current size reads the tail: its garbage is rejected
   EXPECT_EQ(mi_engine_create(&old, &engine), MI_ERR_INVALID_ARGUMENT);
   EXPECT_EQ(engine, nullptr);
   old.struct_size = kEngine100 + 8;
   EXPECT_EQ(mi_engine_create(&old, &engine), MI_ERR_ABI_MISMATCH);
-  EXPECT_NE(last_error().find("80, 120, 136, 160 or 168"), std::string::npos) << last_error();
+  EXPECT_NE(last_error().find("80, 120, 136, 160, 168 or 176"), std::string::npos) << last_error();
 }
 
 // mi_timings, mi_memory_stats and mi_accel_info grew in 1.1: the current sizes get every field, the earlier sizes (128,

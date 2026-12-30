@@ -44,7 +44,7 @@ void gates(const Tensor& a, const Tensor& b, const Tensor& a_log, const Tensor& 
            const Tensor& beta, cudaStream_t stream);
 
 // Scratch for chunk_gated_delta_rule over `total_tokens` tokens (fp32 intermediates, about 74 KB per token).
-std::size_t chunk_gated_delta_rule_workspace_bytes(std::int64_t total_tokens);
+std::size_t chunk_gated_delta_rule_workspace_bytes(std::int64_t total_tokens, int value_heads = kNumVHeads);
 
 // Chunked gated delta rule (chunk 64, q/k L2-normalised in kernel, q scaled by 1/sqrt(128)), fp32 throughout.
 // qkv: bf16 [T, 8192] conv output (row stride a multiple of 8), g: f32 [T, 32], beta: bf16 [T, 32],

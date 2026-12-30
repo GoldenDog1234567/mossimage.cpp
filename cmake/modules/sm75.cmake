@@ -93,6 +93,7 @@ if((MOSSINFER_SM75 OR MOSSINFER_SM70 OR MOSSINFER_SM60) AND _mi_sm75_present)
       src/models/latent_preview/latent_preview.cu
       src/models/moss_dit/dit_kernels.cu
       src/models/moss_dit/snapref.cu
+      src/models/qwen35_text/mini_projection.cu
       src/pipeline/accel/accel_kernels.cu
       src/pipeline/samplers/sampler_kernels.cu
       src/pipeline/samplers/torch_cuda_randn.cu)

@@ -301,7 +301,7 @@ class CpuProtocolTest(ProtocolTestBase):
                                                "te_host_pin": True, "progress_fraction": True, "inspect": True,
                                                "references": True, "check": True, "components": True,
                                                "vision_references": True, "vision_guidance": True, "bf16_fast": True,
-                                               "snapref": True})
+                                               "snapref": True, "mini_encoder": True})
         self.assertEqual(set(res["values"]), {"mode", "block_path", "tier", "attention", "dit_direct_io", "te_host_pin",
                                               "sampler", "scheduler", "noise_layout", "noise_source", "resize",
                                               "mask_encoding", "step_cache", "lora_placement", "snapref.mode",
@@ -750,7 +750,10 @@ class CpuProtocolTest(ProtocolTestBase):
         bad = [({"dit_direct_io": "on"}, '"dit_direct_io" must be "auto", "buffered" or "direct"'),
                ({"dit_direct_io": True}, '"dit_direct_io" must be a string'),
                ({"te_host_pin": "pinned"}, '"te_host_pin" must be "auto", "on" or "off"'),
-               ({"te_host_pin": 1}, '"te_host_pin" must be a string')]
+               ({"te_host_pin": 1}, '"te_host_pin" must be a string'),
+               ({"bf16_fast": 1}, '"bf16_fast" must be true or false'),
+               ({"mini_encoder_projection": 5}, '"mini_encoder_projection" must be a string'),
+               ({"mini_encoder_projection": "a\u0000b"}, '"mini_encoder_projection" must be a string without NUL')]
         for i, (params, message) in enumerate(bad):
             r = self.server.call("load", dict(params, model=missing, tier="reference"), id=i)
             self.assertError(r, "invalid_params", i)
@@ -761,10 +764,13 @@ class CpuProtocolTest(ProtocolTestBase):
                                    {"certificate_dirs": "x"}, {"certificate_dirs": None}, {"dit_direct_io": "auto"},
                                    {"dit_direct_io": "buffered"}, {"dit_direct_io": "direct", "direct_io": True},
                                    {"te_host_pin": "auto"}, {"te_host_pin": "on"}, {"te_host_pin": "off"},
-                                   {"dit_direct_io": None})):
+                                   {"dit_direct_io": None}, {"bf16_fast": False, "mini_encoder_projection": None})):
             r = self.server.call("load", dict(extra, model=missing, tier="reference"), id="ok%d" % i)
             self.assertError(r, "invalid_argument", "ok%d" % i)
             self.assertIn("not found", r["error"]["message"])
+        r = self.server.call("load", {"model": bundle, "tier": "reference", "mini_encoder_projection": missing}, id="me")
+        self.assertError(r, "invalid_argument", "me")
+        self.assertIn("mini_encoder_projection", r["error"]["message"])
         r = self.server.call("load", {"model": bundle, "tier": "high", "certificate_dirs": [missing] * 17,
                                       "dit_direct_io": "buffered", "te_host_pin": "off", "vram_budget_bytes": 1000},
                              id="17")

@@ -48,7 +48,8 @@ constexpr const char* kUsage =
     "                           [--host-ram-budget GiB] [--cache-dir <dir>] [--then-prompt <text>]...\n"
     "                           [--direct-io | --buffered-io] [--te-host-pin auto|on|off]\n"
     "                           [--dit-blocks op_by_op|fused|fused_graphs] [--dit <file>] [--te <file>] [--vae <file>]\n"
-    "                           --tier reference|high|turbo [--attention auto|exact|q8_dp4a|q8_fp8|q8_fp16|...] [--bf16-fast]\n"
+    "                           [--mini-encoder-projection <file>] [--bf16-fast]\n"
+    "                           --tier reference|high|turbo [--attention auto|exact|q8_dp4a|q8|q8_fp8|q8_fp16|...]\n"
     "                           [--preview <preview.png> [--preview-every N]] [--lora <file> [--lora-scale S]]...\n"
     "                           [--lora-strict] [--distill <dir>] [--time-embedding <file>] [--quiet]\n"
     "                           [--init-image <png|jpg> [--strength X] [--mask <png|jpg>] [--resize crop|fit|stretch]]\n"
@@ -74,6 +75,7 @@ constexpr const char* kUsage =
     "--cache-dir;\n"
     "--te loads an INT8 ConvRot / W4A8 text encoder file, --vae a FLUX.2 VAE file (e.g. the full decoder); the tokenizer\n"
     "and configs always come from --model. --preview rewrites a latent preview PNG (no VAE) every N steps.\n"
+    "--mini-encoder-projection uses --te as a Mini Encoder student and projects the selected taps to MOSS text features.\n"
     "--tier (required): reference = bf16 weights and exact attention; high = INT8 or bf16 DiT (all-bf16 weights\n"
     "require 8-bit attention or --bf16-fast for high); turbo = an INT4 ConvRot or NVFP4 DiT (--dit). For everyday\n"
     "use: an INT8 --dit with --tier high. --bf16-fast uses approximate 2-level FP16 GEMMs on sm_80+ GPUs.\n"
@@ -445,6 +447,7 @@ int generate_or_check(const std::vector<std::string>& args, bool check) {
         (f == "--control-strength" ? c.strength : f == "--control-start" ? c.start : c.end) = to_double(f, v);
       }
       else if (f == "--time-embedding") options.time_embedding_file = path_arg(v, f);
+      else if (f == "--mini-encoder-projection") options.mini_encoder_projection = path_arg(v, f);
       else if (f == "--distill") {
         moss_dit::DistillBundle b;
         try {

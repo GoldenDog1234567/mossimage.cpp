@@ -26,12 +26,14 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "weights/model_index.h"
 #include "weights/quant/quant_model.h"
+#include "models/qwen35_text/mini_projection.h"
 
 namespace mi::qwen35_text {
 
@@ -56,11 +58,14 @@ class QuantTextModel {
  public:
   // Throws mi::quant::QuantError (or a weights:: error) for a file the encoder cannot run.
   explicit QuantTextModel(const std::filesystem::path& path);
+  QuantTextModel(const std::filesystem::path& path, const std::filesystem::path& projection);
 
   Precision precision() const { return precision_; }
   const weights::ModelIndex& index() const { return index_; }
   const quant::QuantModel& model() const { return model_; }
   const quant::QuantLinear& embed_tokens() const { return *embed_; }
+  const weights::QwenTextShape& shape() const { return weights::qwen35_text_shape(static_cast<int>(embed_->k)); }
+  const MiniProjection* projection() const { return projection_.get(); }
   // Decoder GEMM `module` (e.g. "language_model.layers.3.self_attn.q_proj"), or nullptr.
   const LinearInfo* find_linear(std::string_view module) const;
   // F32 tensors of the file rounded to bf16, by canonical tensor name; uploaded by the encoder, not streamed.
@@ -71,6 +76,8 @@ class QuantTextModel {
   std::int64_t max_grouped_elems() const { return max_grouped_elems_; }
 
  private:
+  explicit QuantTextModel(quant::QuantModel model);
+  std::unique_ptr<MiniProjection> projection_;
   quant::QuantModel model_;
   weights::ModelIndex index_;
   const quant::QuantLinear* embed_ = nullptr;

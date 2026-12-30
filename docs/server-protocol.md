@@ -27,7 +27,7 @@ If `<pid>` is not running at startup, the server exits with status 1. A malforme
 
 The server trusts its launcher completely: whoever writes to its stdin has the server's file-system rights. The protocol is a local pipe between a launcher and the child it spawned, not an interface for untrusted input.
 - **No network surface.** The server opens no socket and listens on no port. Its only input is stdin.
-- **Paths are used as given.** `generate`'s `output` and `preview_output` are written wherever they point, and an existing file there is overwritten (atomically: a temporary file renamed over it). `load`'s model and component paths, and `generate`'s LoRA paths, dataspace, image inputs, distill bundle, Control and SnapRef adapters are read. The cache directory is written to. `inspect` reads its `path` (only a regular file is opened; its header and small tensors, with the bounds of [c-api.md](c-api.md#file-inspection)). The server does not confine paths to a directory, resolve symlinks, or check ownership.
+- **Paths are used as given.** `generate`'s `output` and `preview_output` are written wherever they point, and an existing file there is overwritten (atomically: a temporary file renamed over it). `load`'s model and component paths (`mini_encoder_projection` included), and `generate`'s LoRA paths, dataspace, image inputs, distill bundle, Control and SnapRef adapters are read. The cache directory is written to. `inspect` reads its `path` (only a regular file is opened; its header and small tensors, with the bounds of [c-api.md](c-api.md#file-inspection)). The server does not confine paths to a directory, resolve symlinks, or check ownership.
 - **The launcher validates paths.** A launcher that takes any of these paths from a user, a web page, a workflow file or another program must check them first. For example, it can confine outputs to its own output directory, reject `..` components and symlinks it did not create, and refuse to overwrite files it does not own.
 - **Run it as the user.** Run the server with the launcher's own (unprivileged) rights, never elevated.
 - **Images are decoded in-process.** `generate`'s `init_image`, `mask`, `control` and `references` image paths are PNG / JPEG files that moss-server decodes itself, with the vendored stb_image decoder. That decoder is hardened (at most 64 MiB per file, at most 16384 pixels per side and 64,000,000 pixels in all, checked from the header before any pixel allocation; fuzzed), but it is not memory-safe: a crafted file can exploit it.
@@ -91,7 +91,7 @@ Params (all optional):
                      "control": true, "accel": true, "preload": true, "release": true, "certificate_dirs": false,
                      "te_host_pin": true, "progress_fraction": true, "inspect": true, "references": true,
                      "check": true, "components": true, "vision_references": true, "vision_guidance": true,
-                     "bf16_fast": true, "snapref": true},
+                     "bf16_fast": true, "snapref": true, "mini_encoder": true},
     "values": {"mode": ["min_memory", "balanced", "max_speed"], "block_path": ["default", "op_by_op", "fused", "fused_graphs"],
                "tier": ["reference", "high", "turbo"], "attention": ["default", "exact", ...], ...,
                "sampler": ["euler", "ab2", ...], ..., "step_cache": ["off", "fbcache"],
@@ -138,6 +138,7 @@ The server's environment steers the search: `MOSSINFER_CUDA_LIBS` (`auto`: the b
 | `vision_guidance` | `MI_CAP_VISION_GUIDANCE` | true | `vision_references`' `weight` guides the sampling, and its `start` / `stop` |
 | `bf16_fast` | `MI_CAP_BF16_FAST` | true | `load`'s `bf16_fast` (requires sm_80+ at run time) |
 | `snapref` | `MI_CAP_SNAPREF` | true | `generate`'s, `preload`'s and `check`'s `snapref` (a SnapRef adapter reads `references`) |
+| `mini_encoder` | `MI_CAP_MINI_ENCODER` | true | `load`'s `mini_encoder_projection` |
 | `accel` | `MI_CAP_ACCEL` | true | `generate`'s `cfg_truncation`, `step_cache`, `step_cache_threshold` |
 | `preload` | `MI_CAP_PRELOAD` | true | the `preload` method |
 | `release` | `MI_CAP_RELEASE` | true | the `release` method; the report's `dit_load` |
@@ -171,7 +172,8 @@ Creates the engine. A loaded engine is released first, because two engines would
 | `certificate_dirs` | any | none | reserved since 2.0: accepted and ignored |
 | `block_path` | string | `"default"` (fused) | DiT block implementation: `"default"`, `"op_by_op"`, `"fused"`, `"fused_graphs"`. All give the same image; the path that ran is the report's `dit_blocks.path`. |
 | `dit_file` | string | `""` (the bundle's `transformer/`) | single-file DiT: INT8 ConvRot, INT4 ConvRot (`turbo`), mixed INT8/bf16 or bf16, ComfyUI layout; or a GGUF DiT, converted once into INT8 ConvRot or bf16 under `cache_dir` ([GGUF DiT files](integration.md#gguf-dit-files)) |
-| `text_encoder_file` | string | `""` (the bundle's `text_encoder/`) | INT8 ConvRot or W4A8 text encoder |
+| `text_encoder_file` | string | `""` (the bundle's `text_encoder/`) | INT8 ConvRot or W4A8 text encoder; a Mini Encoder student with `mini_encoder_projection` |
+| `mini_encoder_projection` | string | `""` (none) | with a student `text_encoder_file`: its MOSS Image Mini Encoder linear projection (`mini_encoder`) |
 | `vae_file` | string | `""` (the bundle's `vae/`) | single FLUX.2 VAE file |
 | `bf16_fast` | bool | false | accelerate bf16 DiT block GEMMs with two-level FP16 (`high`, sm_80+); can change the image |
 | `attention` | string | `"default"` (pre-Ampere: `exact`; `high` and `turbo` on newer GPUs: `q8_fp8` or `q8_fp16`) | `"default"`, `"exact"`, `"q8_fp16"`, `"q8_fp16_f32acc"`, `"q8_fp8"`, `"q8_fp8_f32acc"`, `"q8_dp4a"` (lossy, Pascal sm_61/62 only, `high` or `turbo`) |

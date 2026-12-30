@@ -94,4 +94,12 @@ const std::vector<TeTensor>& qwen35_text_tensors();
 // The entry of a canonical tensor name, or nullptr.
 const TeTensor* find_qwen35_text_tensor(std::string_view name);
 
+// Text-only Qwen3.5 backbones for a Mini Encoder projection. The teacher remains the default.
+struct QwenTextShape {
+  int hidden, intermediate, layers, heads, kv_heads, value_heads;
+};
+const QwenTextShape& qwen35_text_shape(int hidden = 4096);
+const std::vector<TeTensor>& qwen35_text_tensors(int hidden);
+const TeTensor* find_qwen35_text_tensor(std::string_view name, int hidden);
+
 }  // namespace mi::weights

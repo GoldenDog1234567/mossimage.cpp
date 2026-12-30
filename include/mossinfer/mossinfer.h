@@ -167,6 +167,9 @@ MOSSINFER_API const char* mi_last_error_message(void);
 #define MI_CAP_VISION_GUIDANCE 0x400000u
 /* Near-lossless 2-level FP16 acceleration for bf16 DiT block GEMMs (mi_engine_params.bf16_fast, tier high). */
 #define MI_CAP_BF16_FAST 0x800000u
+/* mi_engine_params.mini_encoder_projection: a MOSS Image Mini Encoder student in text_encoder_file, projected to the
+ * MOSS text features. */
+#define MI_CAP_MINI_ENCODER 0x1000000u
 /* SnapRef Moss TA adapters (mi_gen_params.snapref_*): the adapter reads the reference images with its own attention. A
  * SnapRef request needs reference_images and supports runtime LoRAs, except edit adapters. Control and vision
  * references are incompatible with SnapRef. */
@@ -367,10 +370,16 @@ typedef struct mi_engine_params {
   /* Fields after the 160-byte layout (MI_CAP_BF16_FAST). */
   int32_t bf16_fast;               /* 1: accelerate bf16 DiT block GEMMs with 2-level FP16 (tier high); default 0 */
   int32_t _reserved3;              /* must be 0 */
+  /* Fields after the upstream 168-byte layout (MI_CAP_MINI_ENCODER). */
+  /* A MOSS Image Mini Encoder linear projection (safetensors) for a student text encoder in text_encoder_file: the
+   * student's declared taps are projected to the 4096-wide MOSS conditioning. NULL or "" = none (text_encoder_file must
+   * then be a MOSS text encoder). The projection's identity joins the embedding cache key. */
+  const char* mini_encoder_projection;
 } mi_engine_params;
 
 /* Fills the first `struct_size` bytes of `params` with the defaults. struct_size is sizeof(mi_engine_params) of the
- * caller's header: 168, 160 (2.1-2.3), 136 (1.0.0), 120 (an earlier 0.2.0 header) or 80 (0.1.0). */
+ * caller's header: 176 (with mini_encoder_projection), 168 (upstream 2.4), 160 (2.0-2.3), 136 (1.0.0),
+ * 120 (an earlier 0.2.0 header) or 80 (0.1.0). */
 MOSSINFER_API mi_status mi_engine_params_init(mi_engine_params* params, size_t struct_size);
 
 /* Creates an engine on `params->device_index`. Checks the parameters, the model path and that the component files exist

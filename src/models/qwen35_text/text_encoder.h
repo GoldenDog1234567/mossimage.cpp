@@ -165,7 +165,7 @@ class TextEncoder {
   static std::size_t vision_workspace_bytes(std::span<const std::int64_t> lengths);
 
   // Arena persistent bytes a kVramResident encoder allocates (every decoder layer, final_norm, and a quantized
-  // model's bf16-rounded F32 parameters), exact.
+  // model's bf16-rounded F32 parameters and optional Mini Encoder projection), exact.
   static std::size_t persistent_bytes(const weights::ModelIndex& index);
   static std::size_t persistent_bytes(const QuantTextModel& model);
 

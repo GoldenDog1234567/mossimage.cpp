@@ -309,6 +309,7 @@ struct PipelineOptions {
   //     vae/diffusion_pytorch_model.safetensors, read directly, which it then needs.
   std::filesystem::path dit_file;
   std::filesystem::path text_encoder_file;
+  std::filesystem::path mini_encoder_projection;  // requires a student in text_encoder_file
   std::filesystem::path vae_file;
   // P6 step 41: a step-embedder replacement (moss_dit::load_time_embedding, e.g. a distill bundle's
   // time_embedding.safetensors) applied to whichever DiT is loaded, computed in fp32 (MossDit::set_time_embedding).
@@ -491,6 +492,7 @@ struct Result {
   std::string time_embedding;  // PipelineOptions::time_embedding_file when a replacement step embedder ran (else empty)
   std::string te_source;     // the bundle's text_encoder directory or PipelineOptions::text_encoder_file
   std::string te_precision;  // qwen35_text::precision_name: "bf16", "int8_convrot", "w4a8"
+  std::string te_projection; // Mini Encoder projection file, if used
   std::string te_note;       // e.g. a pinned host copy that could not be allocated (the encoder streamed instead)
   std::string preload_note;  // preload(): what it did not load and why (e.g. a DiT the plan parks for the encoder)
   std::string vae_source;    // the bundle's vae directory or PipelineOptions::vae_file
