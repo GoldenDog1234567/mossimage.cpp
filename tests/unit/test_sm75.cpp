@@ -1,5 +1,5 @@
 // src/kernels/sm75: the Turing kernel family's build presence (any device, a smoke test that the sm_75 object library
-// is linked in) and its dtype conversion (built 75-real only, so it runs on a Turing device alone).
+// is linked in) and the dtype conversions shared by the pre-Ampere builds.
 #include <gtest/gtest.h>
 
 #include <cuda_bf16.h>
@@ -10,6 +10,7 @@
 #include <cstring>
 #include <vector>
 
+#include "backend/probe.h"
 #include "core/cuda_check.h"
 #include "core/tensor.h"
 #include "kernels/sm75/sm75.h"
@@ -19,6 +20,15 @@ namespace {
 using mi::DType;
 using mi::Device;
 using mi::Tensor;
+
+bool can_test_conversion() {
+  int dev = 0, minor = 0;
+  if (!mi::kernels::sm75::fp16_weights()) return false;
+  if (!mi::kernels::sm75::turing()) return MOSSINFER_HAVE_SM60;
+  MI_CUDA_CHECK(cudaGetDevice(&dev));
+  MI_CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
+  return minor < 5 ? MOSSINFER_HAVE_SM70 : MOSSINFER_HAVE_SM75;
+}
 
 [[maybe_unused]] float bf16_to_float(std::uint16_t bits) {
   const std::uint32_t u = static_cast<std::uint32_t>(bits) << 16;
@@ -78,8 +88,8 @@ TEST(Sm75Build, VaeAttentionWorkspaceIsBounded) {
 }
 
 TEST(Sm75Build, KernelFamilyPresence) {
-#ifndef MOSSINFER_HAVE_SM75
-  GTEST_SKIP() << "built without MOSSINFER_SM75";
+#if !MOSSINFER_HAVE_SM75 && !MOSSINFER_HAVE_SM60
+  GTEST_SKIP() << "built without pre-Ampere support";
 #else
   EXPECT_TRUE(mi::kernels::sm75::available());
   EXPECT_TRUE(mi::kernels::sm75::needed(7));
@@ -90,10 +100,7 @@ TEST(Sm75Build, KernelFamilyPresence) {
 // bf16 -> fp16 is lossless for in-range values and fp16 -> bf16 recovers the exact bf16 bits, which is what the sm_75
 // attention relies on when it converts q/k/v in place and restores them.
 TEST(GpuSm75Convert, RoundTripIsExactInFp16Range) {
-#ifndef MOSSINFER_HAVE_SM75
-  GTEST_SKIP() << "built without MOSSINFER_SM75";
-#else
-  if (!mi::kernels::sm75::turing()) GTEST_SKIP() << "the sm_75 kernels are built 75-real: needs a Turing device";
+  if (!can_test_conversion()) GTEST_SKIP() << "requires the pre-Ampere fp16 weight path";
   // 65504 is the largest fp16 value but not representable in bf16 (it rounds to 65536, which overflows fp16 to inf):
   // values above fp16's range are the documented sm_75 numerics difference, not tested here.
   const std::vector<float> values = {0.f, 1.f, -1.f, 2.5f, -3.14159f, 123.456f, -1024.f, 32768.f, 1e-3f, -7e-2f};
@@ -107,16 +114,12 @@ TEST(GpuSm75Convert, RoundTripIsExactInFp16Range) {
     EXPECT_EQ(got[i], float_to_bf16_bits(values[i])) << "value " << values[i];
     EXPECT_EQ(bf16_to_float(got[i]), bf16_to_float(float_to_bf16_bits(values[i]))) << "value " << values[i];
   }
-#endif
 }
 
 // GEMM input rows: an in-range row converts exactly with scale 1; a row above fp16's range is scaled by the power of
 // two that brings it in range, and inv_scale undoes it exactly (bf16 values times a power of two stay representable).
 TEST(GpuSm75Convert, GemmRowsScaleOnlyOutOfRangeRows) {
-#ifndef MOSSINFER_HAVE_SM75
-  GTEST_SKIP() << "built without MOSSINFER_SM75";
-#else
-  if (!mi::kernels::sm75::turing()) GTEST_SKIP() << "the sm_75 kernels are built 75-real: needs a Turing device";
+  if (!can_test_conversion()) GTEST_SKIP() << "requires the pre-Ampere fp16 weight path";
   constexpr int kRows = 3, kCols = 8, kSrcStride = 12;
   const std::vector<float> rows[kRows] = {{1.f, -2.5f, 3.f, 0.f, 1e-3f, -7e-2f, 123.f, 32768.f},
                                           {1e5f, -2.5f, 3.f, 0.f, 1e-2f, -7e-2f, 123.f, 65536.f},
@@ -153,5 +156,4 @@ TEST(GpuSm75Convert, GemmRowsScaleOnlyOutOfRangeRows) {
       EXPECT_EQ(back, r == 2 && c == 1 ? 0.f : bf) << "row " << r << " col " << c;
     }
   }
-#endif
 }

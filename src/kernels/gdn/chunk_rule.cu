@@ -371,7 +371,9 @@ __global__ void __launch_bounds__(kThreads) state_kernel(const int* __restrict__
   }
 }
 
-// Oracle: one block per (head, sequence), thread c owns state column S[:, c] (smem, [k][v]).
+// Oracle: all threads reduce q/k as before, while each block owns half the independent state columns
+// so the reference also fits Pascal's shared-memory limit.
+constexpr int kOracleCols = kHeadDim / 2;
 __global__ void __launch_bounds__(kHeadDim) recurrent_kernel(const __nv_bfloat16* __restrict__ qkv,
                                                              std::int64_t qkv_stride, const float* __restrict__ g,
                                                              const __nv_bfloat16* __restrict__ beta,
@@ -380,13 +382,15 @@ __global__ void __launch_bounds__(kHeadDim) recurrent_kernel(const __nv_bfloat16
   extern __shared__ float4 smem_raw[];
   float* s = reinterpret_cast<float*>(smem_raw);
   __shared__ float sq[kHeadDim], sk[kHeadDim], red[2][kHeadDim / 32];
-  const int h = blockIdx.x, kh = h / (kNumVHeads / kNumKHeads), seq = blockIdx.y, c = threadIdx.x;
+  const int heads = gridDim.x, h = blockIdx.x, kh = heads == kNumKHeads ? h : h / 2, seq = blockIdx.y, c = threadIdx.x;
   const int lane = c & 31, warp = c >> 5;
-  for (int k = 0; k < kHeadDim; ++k) s[k * kHeadDim + c] = 0.f;
+  const int column = static_cast<int>(blockIdx.z) * kOracleCols + c;
+  if (c < kOracleCols) {
+    for (int k = 0; k < kHeadDim; ++k) s[k * kOracleCols + c] = 0.f;
+  }
   for (int t = cu[seq]; t < cu[seq + 1]; ++t) {
     const __nv_bfloat16* row = qkv + t * qkv_stride;
     const float q = bf(row[kh * kHeadDim + c]), k = bf(row[kKeyDim + kh * kHeadDim + c]);
-    const float v = bf(row[2 * kKeyDim + h * kHeadDim + c]);
     const float qq = warp_sum(q * q), kk = warp_sum(k * k);
     if (lane == 0) {
       red[0][warp] = qq;
@@ -401,26 +405,29 @@ __global__ void __launch_bounds__(kHeadDim) recurrent_kernel(const __nv_bfloat16
     sq[c] = q * rsqrtf(qs + kNormEps) / kSqrtHeadDim;
     sk[c] = k * rsqrtf(ks + kNormEps);
     __syncthreads();
-    const float decay = expf(g[t * kNumVHeads + h]), b = bf(beta[t * kNumVHeads + h]);
-    float kv = 0.f;
-    for (int i = 0; i < kHeadDim; ++i) {
-      const float sv = s[i * kHeadDim + c] * decay;
-      s[i * kHeadDim + c] = sv;
-      kv = fmaf(sv, sk[i], kv);
+    if (c < kOracleCols) {
+      const float v = bf(row[2 * kKeyDim + h * kHeadDim + column]);
+      const float decay = expf(g[t * heads + h]), b = bf(beta[t * heads + h]);
+      float kv = 0.f;
+      for (int i = 0; i < kHeadDim; ++i) {
+        const float sv = s[i * kOracleCols + c] * decay;
+        s[i * kOracleCols + c] = sv;
+        kv = fmaf(sv, sk[i], kv);
+      }
+      const float delta = (v - kv) * b;
+      float o = 0.f;
+      for (int i = 0; i < kHeadDim; ++i) {
+        const float sv = fmaf(sk[i], delta, s[i * kOracleCols + c]);
+        s[i * kOracleCols + c] = sv;
+        o = fmaf(sv, sq[i], o);
+      }
+      out[(static_cast<std::int64_t>(t) * heads + h) * kHeadDim + column] = o;
     }
-    const float delta = (v - kv) * b;
-    float o = 0.f;
-    for (int i = 0; i < kHeadDim; ++i) {
-      const float sv = fmaf(sk[i], delta, s[i * kHeadDim + c]);
-      s[i * kHeadDim + c] = sv;
-      o = fmaf(sv, sq[i], o);
-    }
-    out[(static_cast<std::int64_t>(t) * kNumVHeads + h) * kHeadDim + c] = o;
     __syncthreads();  // sq, sk, red are rewritten by the next token
   }
-  if (final_state != nullptr) {
-    float* fs = final_state + (static_cast<std::int64_t>(seq) * kNumVHeads + h) * kHeadDim * kHeadDim;
-    for (int k = 0; k < kHeadDim; ++k) fs[k * kHeadDim + c] = s[k * kHeadDim + c];
+  if (final_state != nullptr && c < kOracleCols) {
+    float* fs = final_state + (static_cast<std::int64_t>(seq) * heads + h) * kHeadDim * kHeadDim;
+    for (int k = 0; k < kHeadDim; ++k) fs[k * kHeadDim + column] = s[k * kOracleCols + c];
   }
 }
 
@@ -465,7 +472,7 @@ void allow_dynamic_smem(Kernel kernel, int bytes) {
 // recurrent form computes the same rule (the chunked algorithm is an algebraic rearrangement of it) with the 128 state
 // columns split across two launches of 64: every state column is independent, so the split is exact. 33 KiB of dynamic
 // shared memory, 64 threads per block. Built in an MOSSINFER_SM75 build only (the dispatch below).
-#if MOSSINFER_HAVE_SM75
+#if MOSSINFER_HAVE_SM75 || MOSSINFER_HAVE_SM60
 constexpr int kSm75Cols = 64;
 
 template <typename OutT>
@@ -562,11 +569,10 @@ void chunk_gated_delta_rule(const Tensor& qkv, const Tensor& g, const Tensor& be
   Workspace ws{};
   workspace_layout(tokens, workspace, &ws);
 
-  // sm_75: the chunked kernels need ~85 KiB of shared memory, over Turing's 64 KiB per block. The recurrent form above
-  // computes the same rule with 33 KiB; its numerics are fp32 like the chunked path's. Only an MOSSINFER_SM75 build
-  // checks (once per device, kernels::sm75::turing()); without it the probe never accepts a 7.x device.
-#if MOSSINFER_HAVE_SM75
-  if (kernels::sm75::turing()
+  // The chunked kernels need ~85 KiB of shared memory, over Pascal's 48 KiB and Turing's 64 KiB per block.
+  // The recurrent form above computes the same rule with 33 KiB and also uses fp32 accumulators.
+#if MOSSINFER_HAVE_SM75 || MOSSINFER_HAVE_SM60
+  if (kernels::sm75::fp16_weights()
 #if MOSSINFER_HAVE_SM70
       && !kernels::sm70::volta()  // Volta's 96 KiB fits the faster chunked rule.
 #endif
@@ -601,9 +607,8 @@ void recurrent_gated_delta_rule_reference(const Tensor& qkv, const Tensor& g, co
                                           cudaStream_t stream) {
   check_rule_args(qkv, g, beta, cu_seqlens, out, DType::kF32, final_state);
   const int num_seqs = static_cast<int>(cu_seqlens.dim(0) - 1);
-  constexpr int kSmem = kHeadDim * kHeadDim * sizeof(float);
-  allow_dynamic_smem(recurrent_kernel, kSmem);
-  recurrent_kernel<<<dim3(kNumVHeads, num_seqs), kHeadDim, kSmem, stream>>>(
+  constexpr int kSmem = kHeadDim * kOracleCols * sizeof(float);
+  recurrent_kernel<<<dim3(static_cast<unsigned>(g.dim(1)), num_seqs, kHeadDim / kOracleCols), kHeadDim, kSmem, stream>>>(
       qkv.ptr<__nv_bfloat16>(), qkv.stride[0], g.ptr<float>(), beta.ptr<__nv_bfloat16>(), cu_seqlens.ptr<int>(),
       out.ptr<float>(), final_state ? final_state->ptr<float>() : nullptr);
   MI_CUDA_CHECK_LAUNCH();

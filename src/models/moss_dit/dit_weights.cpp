@@ -520,7 +520,7 @@ void pack_block_fp16_2lvl(BlockTensors& b, float* scale_base, SlotsMap* slots, c
 }  // namespace
 
 void BlockWeights::enable_fp16_2lvl(cudaStream_t stream) {
-  if (fp16_2lvl_ || kernels::sm75::turing()) return;
+  if (fp16_2lvl_ || kernels::sm75::fp16_weights()) return;
   std::size_t resident_count = 0;
   for (int i = 0; i < kNumBlocks; ++i) resident_count += resident(i) ? 1 : 0;
   const std::size_t total_blocks = resident_count + static_cast<std::size_t>(nbuf_);

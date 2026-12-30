@@ -20,16 +20,17 @@ MossInfer is a low-level engine: it runs what the caller asks for, refuses what 
 |---|---|
 | Platform | Linux x86-64 and Windows x64 (MSVC), each in a `cu12` and a `cu13` flavour, as a full package and a `-system-cuda` package. CI builds, packages and runs the CPU tests of all four standard flavours, plus the Windows CUDA 13 Turing build (`-sm75`) and Linux CUDA 12 Volta build (`-sm70`); GPU runs are verified on Linux `cu13`, and on Linux `cu12` for Volta. |
 | GPUs | NVIDIA compute capability 8.x and 12.x: RTX 30xx, RTX 40xx, RTX 50xx, A100/A10/A40, L4/L40, RTX PRO Blackwell. Compute capability 7.5 (Turing: RTX 20xx, T4, GTX 16xx) with a build configured `-DMOSSINFER_SM75=ON`: the bf16 GEMMs run as fp16 tensor-core GEMMs, INT8/INT4 ConvRot files run the INT8 GEMMs (INT4 through the INT8 unpack fallback), the exact attention and the VAE use the sm_75 kernels, and an unset attention resolves to `exact` (Turing's `q8_fp16` runs only when asked for). See [sm75.md](sm75.md). Compute capability 7.0 (Volta, Tesla V100) with CUDA 12 and `-DMOSSINFER_SM70=ON`: dedicated fp16 tensor-core attention and exact INT8 GEMMs, sharing the Turing layer’s conversion and VAE paths. See [sm70.md](sm70.md). |
+| Pascal GPUs | CUDA 12 with `-DMOSSINFER_SM60=ON` adds compute capabilities 6.0, 6.1 and 6.2. The [Pascal preset](sm60.md) keeps attention exact by default and uses packed INT4 on 6.1 and 6.2. |
 | Models | MOSS-Image Base and SFT only: the official Hugging Face folders (bf16), read in place, and fine-tunes with the same architecture; other models are refused when they load. See [Supported models](#supported-models). |
 | Component model files | a single-file DiT, text encoder or VAE next to the bundle folder: ComfyUI and community files, INT8 ConvRot, INT4 ConvRot and NVFP4 DiT (NVFP4 on RTX 50 only), INT8 ConvRot and W4A8 text encoder (`dit_file`, `text_encoder_file`, `vae_file`); community GGUF DiTs (Q8_0, Q6_K, Q5_K, Q4_K, Q4_0, BF16, F16), converted once into INT8 ConvRot or bf16 ([GGUF DiT files](#gguf-dit-files)) |
 | Generation | text-to-image with the official app's parameters: prompt, negative prompt, size, steps, CFG, shift, seed, skip layers, skip-layer guidance |
-| Quality tier | required, the caller's choice: `reference` (the DiT's bf16 GEMMs, exact attention), `high` (the loaded DiT's INT8 or bf16 GEMMs, 8-bit attention), `turbo` (a 4-bit DiT: INT4, or NVFP4 on an RTX 50, 8-bit attention); a tier the loaded files cannot run is refused with the reason, and the tier that ran is reported. On an `MOSSINFER_SM75` build all three run; an unset attention resolves to `exact` ([sm75.md](sm75.md#tiers-on-sm_75)) |
+| Quality tier | required, the caller's choice: `reference` (bf16 weights, exact attention), `high` (INT8 or bf16 DiT; all-bf16 weights require 8-bit attention or `bf16_fast` for `high`), `turbo` (a 4-bit DiT: INT4, or NVFP4 on an RTX 50). A tier the loaded files cannot run is refused with the reason, and the tier that ran is reported. |
 | Image input | img2img (an init image and a denoise strength) and inpainting (a mask), with crop / fit / stretch resizing; pixels (library) or PNG / JPEG files (both surfaces). Needs the VAE encoder, which runs as fp32 SIMT convolutions on an `MOSSINFER_SM75` build ([sm75.md](sm75.md#limits-on-sm_75)) |
 | Hires fix | a second pass at a larger size from the first pass upscaled, with its own strength and steps. Encodes the upscaled image (fp32 SIMT convolutions on an `MOSSINFER_SM75` build) |
 | Distill bundles | few-step distilled checkpoints shipped as a bundle folder (time embedding, LoRA, data-space sampler parameters), applied per engine and per generation |
 | Control adapters | a control adapter file (a LoRA with a widened DiT input embedder, e.g. the MOSS-Image color / depth control) with one conditioning image per kind, each with a strength and a step window; pixels (library) or PNG / JPEG files (both surfaces). Opt-in. It is a LoRA, so an `MOSSINFER_SM75` build refuses it with `not_supported` |
 | Lossy accelerators | CFG truncation and a step cache (First-Block Cache), off by default. Opt-in: they change the image. |
-| Attention mode | exact (FlashAttention-2) or one of four 8-bit modes, as an override of the tier's default. An `-DMOSSINFER_SM75=ON` build runs `exact` (its own m16n8k8 kernel) and, on Turing, `q8_fp16` when it is given; the tier's 8-bit default resolves to `exact` with the reason saying so ([sm75.md](sm75.md#limits-on-sm_75)) |
+| Attention mode | `exact` or an 8-bit mode, as an override of the tier's default. Pre-Ampere defaults to `exact`. Turing supports explicit `q8_fp16` ([sm75.md](sm75.md#limits-on-sm_75)); Pascal sm_61/62 supports explicit `q8_dp4a` ([sm60.md](sm60.md#pascal-int8-attention)). |
 | LoRAs | a list of files with strengths per generation, applied at run time: kohya, PEFT / diffusers, LyCORIS LoHa and LoKr, and full deltas; per-file reports and warnings. Their fused GEMM kernels are sm_80+, so an `MOSSINFER_SM75` build merges them into the weights at load (reported as `merged`) |
 | Samplers and schedulers | 9 samplers (Euler, AB2, Euler ancestral, Heun, DPM++ 2M, DPM++ 2M SDE, ER-SDE, RES multistep, data-space), 7 schedulers, noise layout and source, eta, s_noise, flow multiplier |
 | Preview | a latent preview image during sampling, every N steps (library: a callback with RGB8; server: a PNG rewritten in place and a `preview` event) |
@@ -38,7 +39,7 @@ MossInfer is a low-level engine: it runs what the caller asks for, refuses what 
 | Memory modes | `min_memory`, `balanced`, `max_speed`, plus explicit VRAM and RAM budgets and a VRAM reserve. The engine plans against the VRAM that is actually free and streams the model when it doesn't fit. |
 | Integration surfaces | the C library (`libmossinfer`) and the sidecar process (`moss-server`), with the same features |
 | Run-time control | progress: the phase and step, and the whole job's share done and time left over every phase, the text encoder and model loads included (`fraction`, `eta_seconds`); cancel from any thread, one job (generation, preload or release) at a time per engine, device probe and build recommendation |
-| Preload | load the models for a request before the first generation (`mi_engine_preload()`, server `preload`), so the first image starts sampling at once; the next generation of a like request loads nothing and gives the same bits |
+| Preload | `mi_engine_preload()` or server `preload` loads the DiT unless the plan parks it, the required VAE models and any host-resident text encoder copy. A VRAM-resident text encoder loads on the first prompt that needs encoding. |
 | Soft unload | free the VRAM and keep the engine (`mi_engine_release()`, server `release`), optionally with the DiT kept in RAM for a fast reload over PCIe (`keep_host_copy`); the embedding cache survives it. See [Fast switching](#fast-switching). |
 | System CUDA reuse | a compatible cuBLASLt from the user's CUDA install, used by the `-system-cuda` package or on request (`MOSSINFER_CUDA_LIBS=system`); the probe reports which copy runs (verified on Linux; see [CUDA libraries](#cuda-libraries)) |
 | Output | PNG file (both surfaces), or RGB8 in memory (library), plus a JSON report per image |
@@ -65,13 +66,13 @@ These are designed and partly built. The launcher can prepare for them now (see 
 
 | Area | Status |
 |---|---|
-| GPUs with compute capability below 8.0 unless the build enables `MOSSINFER_SM75` or `MOSSINFER_SM70` (GTX 16xx, RTX 20xx, V100 and older) | not supported without those options: the standard build needs bf16 tensor cores. `-DMOSSINFER_SM75=ON` adds Turing (7.5); `-DMOSSINFER_SM70=ON` (CUDA 12 only) adds Volta (7.0) and Turing (7.5); older than 7.0 stays unsupported |
+| GPUs below compute capability 8.0 on standard builds | `MOSSINFER_SM75` adds Turing (7.5). With CUDA 12, `MOSSINFER_SM70` adds Volta and Turing, and `MOSSINFER_SM60` adds Pascal independently of both. GPUs older than Pascal are unsupported. |
 | GPUs with compute capability 9.x, 10.x or 11.x (H100/H200, B200/GB200 and similar) | not supported: no kernels are built for them |
-| AMD, Intel and Apple GPUs; CPU-only machines; macOS | not supported by the engine. Separate programs in their own packages run txt2img at the reference tier: `moss-infer-hip` on AMD Radeon RX 7900 (gfx1100) and RX 9000 (gfx1200, gfx1201) GPUs with ROCm 7 on Linux ([hip.md](hip.md)), `moss-infer-vulkan` on other Vulkan GPUs ([vulkan.md](vulkan.md)) |
+| AMD, Intel and Apple GPUs; CPU-only machines; macOS | not supported by the CUDA engine. Separate programs run on supported GPUs: `moss-infer-hip` for reference txt2img on AMD Radeon RX 7900 and RX 9000 with ROCm 7 on Linux ([hip.md](hip.md)), and `moss-infer-vulkan` for bf16 and INT8 ConvRot DiTs on Vulkan ([vulkan.md](vulkan.md)). |
 | 32-bit systems | not supported |
 | One generation split across several GPUs | not supported. One engine per GPU is the intended pattern (not yet tested on multi-GPU machines). |
 | Several generations at once on one engine | not supported: queue them in the launcher |
-| A ComfyUI checkpoint or models folder as the model path | not supported: the model path is a bundle folder; ComfyUI files load as component files |
+| A ComfyUI checkpoint or models folder as the engine's model path | not supported: the engine takes a bundle and separate component files. The independent Flask WebUI can discover those files from a ComfyUI models folder. |
 | An automatic tier | not supported since 2.0: the caller chooses `reference`, `high` or `turbo` |
 | NVFP4 DiT files on GPUs other than the RTX 50 series (compute capability 12.0) | not supported: refused (`MI_ERR_MODEL`) with `NVFP4 needs an RTX 50 GPU (compute capability 12.0); use the INT8 file …`. There is no bf16 decode fallback. A build without the sm_120a NVFP4 kernels (`MOSSINFER_NVFP4=OFF`, CUDA < 12.8) refuses them on an RTX 50 too. |
 | Pixel data over the server protocol | not supported: the server takes image file paths |
@@ -209,6 +210,7 @@ cmake --install build/linux-cuda13 --component Unspecified --prefix build/linux-
 
 - **glibc:** the archive needs the glibc of the machine that built it, or a newer one. Build on the oldest distribution you want to support. CI uses Ubuntu 22.04, which gives glibc 2.35. A build from a rolling distribution such as Arch will not start on Ubuntu LTS.
 - **Linux CUDA 12 with Volta:** use the `linux-cuda12-sm70` configure/build/test/package presets. This produces a `-sm70` package; CUDA 13 cannot build or run the Volta backend. See [sm70.md](sm70.md#build).
+- **Linux CUDA 12 with Pascal:** use `linux-cuda12-sm60` to build a `-sm60` package. See [sm60.md](sm60.md) for build and runtime details.
 - **Windows CUDA 13 with Turing:** from a Visual Studio x64 developer prompt, run `cmake --preset windows-msvc-cuda13-sm75`, `cmake --build --preset windows-msvc-cuda13-sm75`, `ctest --preset windows-msvc-cuda13-sm75`, then `cpack --config build/windows-msvc-cuda13-sm75/CPackConfig.cmake -B build/windows-msvc-cuda13-sm75`. This creates the full `-sm75.zip` package; the ordinary presets remain Ampere-and-newer. Any preset takes `-DMOSSINFER_SM75=ON`; what the build adds is in [sm75.md](sm75.md#build).
 - **Other presets:** `linux-cuda12`, `windows-msvc-cuda13` and `windows-msvc-cuda12`. The Windows presets run from a Visual Studio 2022 x64 developer prompt.
 
@@ -369,6 +371,8 @@ Decision procedure for the launcher:
 
 **Volta machines.** Install a CUDA 12 `-sm70` build. Even with a CUDA 13-capable driver, a machine containing only Volta devices receives `recommended_flavour: "cu12"`. The standard packages do not support these devices. The Turing compatibility restrictions also apply to Volta; see [sm70.md](sm70.md).
 
+**Pascal machines.** Use a CUDA 12 build with the `-sm60` suffix. Its probe reports support for compute capabilities 6.0, 6.1 and 6.2 and recommends `cu12` on a Pascal-only machine. Offer `q8_dp4a` only if `hello.values.attention` includes it and the selected supported device reports `compute_capability` `6.1` or `6.2`. See [sm60.md](sm60.md).
+
 **Turing machines.** The standard packages carry no `sm_75` kernel image, so their `hello` lists a compute capability
 7.5 device as unsupported (`"this build has no kernel image for compute capability 7.5"`). Install the `-sm75` package
 instead (the Windows CUDA 13 one today; any build configured `-DMOSSINFER_SM75=ON` carries it, and so does the Linux
@@ -473,9 +477,9 @@ Bindings in other languages can follow the frozen struct layouts in [c-api.md](c
 | GPU | `device_index` / `device` | From `hello`'s device list. Supported devices only. |
 | Model | `model_path` / `model` | The Base or SFT folder. |
 | Model files | `dit_file`, `text_encoder_file`, `vae_file` | Optional file pickers next to the model folder, empty by default (the folder's own components). Offer them when `MI_CAP_MODEL_FILES` / `model_files` is set. |
-| Quality tier | `tier`: `reference` / `high` / `turbo` (required) | The launcher chooses; the engine has no default. Recommended: an INT8 DiT with `high`. Build the menu from the DiT's `tiers` (`mi_inspect_file()` / `inspect`, the engine's own decision) and pre-select `high` for a bf16 or INT8 DiT and `turbo` for an INT4 or NVFP4 one. Show the tier that ran (`mi_result_tier()`, or the report's `quality` and `models`). |
+| Quality tier | `tier`: `reference` / `high` / `turbo` (required) | The launcher chooses; the engine has no default. Recommended: an INT8 DiT with `high`. Build the menu from the DiT's `tiers` (`mi_inspect_file()` / `inspect`). Pre-select `high` for a bf16 or INT8 DiT and `turbo` for an INT4 or NVFP4 one, except that all-bf16 weights on pre-Ampere use `reference` by default. Show the tier that ran (`mi_result_tier()`, or the report's `quality` and `models`). |
 | Distill bundle | `distill_dir` / `distill` (engine) | An optional folder picker. Set the same bundle on the engine and on each generation (the engine takes its time embedding). Leave steps, CFG and the sampler unset to get the bundle's. |
-| Attention | `attention`: `default` / `exact` / `q8_fp8` / ... | An advanced setting, default `default` (the tier's default: 8-bit for `high` and `turbo`). |
+| Attention | `attention`: `default` / `exact` / `q8_fp8` / `q8_dp4a` / ... | An advanced setting. `default` is exact before Ampere, 8-bit for `high` and `turbo` on newer GPUs. |
 | LoRA strictness | `lora_strict` | Off. Turn it on only for workflows where a partly applied LoRA must fail instead of warn. |
 | Text-encoder pinning | `te_host_pin`: `auto` / `on` / `off` | An advanced setting, default `auto`. A pinned copy of a host-resident text encoder uploads faster and holds page-locked RAM: `off` on machines that need the RAM for other applications, `on` where RAM is plentiful. Offer it when `MI_CAP_TE_HOST_PIN` / `te_host_pin` is set. |
 | DiT reads | `dit_direct_io`: `auto` / `buffered` / `direct` | An advanced setting, default `auto` (direct I/O unless the file system gains nothing from it or the files are already cached). `buffered` when the model sits on storage that handles direct I/O badly; `direct_io` (all reads direct) is for cold-cache measurements only. |
@@ -530,6 +534,7 @@ Features are announced by a capability bit. Check `mi_capabilities()`, or `capab
 | Soft unload | `MI_CAP_RELEASE` (0x2000) | `"release"` | set | `mi_engine_release()` / `release`, the report's `dit_load` |
 | Text-encoder pinning | `MI_CAP_TE_HOST_PIN` (0x8000) | `"te_host_pin"` | set | `te_host_pin` |
 | File inspection | `MI_CAP_INSPECT` (0x20000) | `"inspect"` | set | `mi_inspect_file()` / `inspect` |
+| Two-level FP16 | `MI_CAP_BF16_FAST` (0x800000) | `"bf16_fast"` | set | `bf16_fast` (sm_80+) |
 
 Future features will arrive the same way: **new trailing struct fields, new enum values and new capability bits** in the C API, and **new optional parameters** for the server. Leaving them unset keeps today's behaviour. A program built against an older header keeps working with a newer library, because the library accepts every older struct size (see [Versioning](#versioning)).
 
@@ -572,7 +577,7 @@ Attach it to bug reports, together with the server's stderr log and `hello`'s `p
 - **Pass a tier.** `mi_engine_params.tier` (server: `load`'s `tier`, CLI: `--tier`) is required: `MI_TIER_REFERENCE`, `MI_TIER_HIGH` or `MI_TIER_TURBO`. `MI_TIER_AUTO`, the zero default, now fails `mi_engine_create()` with `MI_ERR_INVALID_ARGUMENT`; a `load` without `tier` is `invalid_params`. What 1.x `auto` ran without a certificate: `REFERENCE` for the bf16 bundle, `HIGH` with `attention` `EXACT` for an INT8 DiT. For speed, use `HIGH` with its default 8-bit attention.
 - **Treat the certificate fields as inert.** The engine reads no quality certificates and packages ship none. `certificate_dirs` is ignored, `MI_CAP_CERTIFICATE_DIRS` is never set, `mi_tier_info.certified` and `run_certified` are 0, `MI_TEXT_CERTIFICATE` is `""`, and the server's `done` has no `certified`. The report's `models.dit` has `tier` instead of `tier_requested`, `tier_effective` and `certified`; its `quality` object keeps what ran (tier, configuration, numerics, cuBLASLt, GPU class, model paths) without `reason` or `certificate`.
 
-`hello`'s `values.tier` lists exactly the accepted names, and `inspect`'s `tiers` exactly the tiers `generate` accepts for a DiT. The server protocol is version 2: send `protocol_version` 2 in `hello`.
+`hello`'s `values.tier` lists the accepted names. `inspect`'s `tiers` describes file compatibility; use `check` to validate the selected GPU, tier and attention. The server protocol is version 2: send `protocol_version` 2 in `hello`.
 
 ## Licensing and redistribution
 

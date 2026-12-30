@@ -23,6 +23,13 @@ std::string cuda_version_string(int v) {
 
 std::string cc_string(int major, int minor) { return std::to_string(major) + "." + std::to_string(minor); }
 
+// The Pascal preset lowers the minimum to 6.0 without necessarily building either 7.x dispatcher.
+// Even an unknown architecture list (native/all) or matching PTX cannot supply a missing kernel family.
+bool has_device_image(const std::vector<CudaArch>& archs, const DeviceInfo& d, bool ptx_jit_ok) {
+  if (d.cc_major == 7 && !(d.cc_minor < 5 ? MOSSINFER_HAVE_SM70 : MOSSINFER_HAVE_SM75)) return false;
+  return compatible_image(archs, d.cc_major, d.cc_minor, ptx_jit_ok);
+}
+
 // One entry such as "89", "86-real", "120-virtual" or "120a-real"; false if it is not of that form.
 bool parse_arch(std::string_view s, CudaArch& out) {
   bool sass = true;
@@ -131,14 +138,17 @@ void evaluate_device(DeviceInfo& dev, int driver_version, int build_cuda_version
   dev.supported = false;
   dev.reason.clear();
   if (std::tie(dev.cc_major, dev.cc_minor) < std::tie(kMinComputeMajor, kMinComputeMinor)) {
-    // The sm_80 path needs Ampere; a build with the sm_75 kernel family reaches down to Turing.
     dev.reason = "compute capability " + cc_string(dev.cc_major, dev.cc_minor) + " is below the required " +
                  cc_string(kMinComputeMajor, kMinComputeMinor) +
-                 (MOSSINFER_HAVE_SM70 ? " (Volta or newer)" :
+                 (MOSSINFER_HAVE_SM60 ? " (Pascal or newer)" : MOSSINFER_HAVE_SM70 ? " (Volta or newer)" :
                   MOSSINFER_HAVE_SM75 ? " (Turing or newer)" : " (Ampere or newer)");
     return;
   }
   const Flavour build = flavour_of_cuda_version(build_cuda_version);
+  if (dev.cc_major == 6 && build_cuda_version >= 13000) {
+    dev.reason = "Pascal needs a CUDA 12 build; CUDA 13 removed its compilation and library support";
+    return;
+  }
   if (dev.cc_major == 7 && dev.cc_minor < 5 && build_cuda_version >= 13000) {
     dev.reason = "Volta needs a CUDA 12 build; CUDA 13 removed its compilation and library support";
     return;
@@ -153,10 +163,10 @@ void evaluate_device(DeviceInfo& dev, int driver_version, int build_cuda_version
     return;
   }
   const bool ptx_jit_ok = driver_version >= build_cuda_version;
-  if (!compatible_image(archs, dev.cc_major, dev.cc_minor, ptx_jit_ok)) {
+  if (!has_device_image(archs, dev, ptx_jit_ok)) {
     dev.reason = "this build has no kernel image for compute capability " + cc_string(dev.cc_major, dev.cc_minor) +
                  " (built for " + build_architectures_string() + ")";
-    if (compatible_image(archs, dev.cc_major, dev.cc_minor, true)) {
+    if (has_device_image(archs, dev, true)) {
       dev.reason += "; its PTX needs a driver for CUDA " + cuda_version_string(build_cuda_version) +
                     " or newer to JIT-compile, the driver supports " + cuda_version_string(driver_version);
     }
@@ -177,7 +187,7 @@ void recommend(ProbeResult& r, const std::vector<CudaArch>& archs) {
     any_capable = true;
     // The release flavours share this build's architecture list. PTX is assumed JIT-able: the recommended flavour's
     // driver is new enough for its own toolkit.
-    if (compatible_image(archs, d.cc_major, d.cc_minor, true)) {
+    if (has_device_image(archs, d, true)) {
       any_image = true;
       if (d.cc_major > 7 || (d.cc_major == 7 && d.cc_minor >= 5)) any_cuda13_image = true;
     } else {

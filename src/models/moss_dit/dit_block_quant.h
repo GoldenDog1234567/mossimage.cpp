@@ -32,7 +32,7 @@
 //   Runtime LoRA (P6 step 42): an active side-branch site adds Δ = Σ s_i B_i (A_i x) inside its GEMM (kernels/lora).
 //   An INT4 site runs the INT8 LoRA GEMM on its operands unpacked to INT8 (unpack_int4): the int32 dot products and
 //   the epilogue are the INT4 GEMM's, so the base result is bit for bit the plain INT4 one (at INT8 GEMM speed).
-//   On GPUs without INT4 MMA (int4_mma_native(); QuantBlockBuffers::int4_via_int8) every INT4 site runs that way,
+//   On GPUs without INT4 MMA or packed DP4A (QuantBlockBuffers::int4_via_int8) every INT4 site runs that way,
 //   with the plain INT8 GEMMs: the same bits as the INT4 GEMMs, at the INT8 rate.
 //   Attention: exact (attention::flash_fwd) or 8-bit (attention_q8, any of its variants; SageAttention2++ by default).
 // The INT8 path's numerics are those of comfy-kitchen's int8_linear with ConvRot (see kernels/quant/quant.h): the
@@ -65,8 +65,9 @@ enum class AttentionMode {
   kQ8Fp16F32Acc,  //   fp16, fp32 accumulation
   kQ8Fp8,         //   e4m3, fp16 accumulation per tile flushed into fp32 (SageAttention2++; the High tier's default)
   kQ8Fp8F32Acc,   //   e4m3, fp32 accumulation
+  kQ8Dp4a,        //   Pascal sm_61/62: fp32 probabilities and accumulation, bf16 V
 };
-// "exact", "q8_fp16", "q8_fp16_f32acc", "q8_fp8", "q8_fp8_f32acc" (the report's tokens).
+// "exact", "q8_fp16", "q8_fp16_f32acc", "q8_fp8", "q8_fp8_f32acc", "q8_dp4a" (the report's tokens).
 const char* attention_mode_name(AttentionMode m);
 // One of those names, or "q8" (= q8_fp8); throws std::invalid_argument otherwise.
 AttentionMode parse_attention_mode(std::string_view name);
@@ -86,7 +87,7 @@ struct QuantBlockBuffers {
   void* lora_workspace = nullptr;
   std::size_t lora_workspace_bytes = 0;
   // INT4 linears through the INT8 GEMMs on their operands unpacked to INT8 (bit for bit the INT4 GEMMs' results): every
-  // INT4 linear when int4_via_int8 (GPUs without INT4 MMA, int4_mma_native()), else those with an active LoRA site.
+  // INT4 linear when int4_via_int8, else those with an active LoRA site.
   // Their weight is unpacked here: kInt4UnpackBytes, 16-byte aligned.
   bool int4_via_int8 = false;
   void* int4_unpack = nullptr;
@@ -109,6 +110,7 @@ struct QuantBlockBuffers {
 // measured: 91.7 TOPS INT4 against 620-640 TOPS INT8), so the INT4 linears run the INT8 GEMMs there.
 bool int4_mma_native(int major, int minor);
 bool int4_mma_native();  // the current device (true when it cannot be queried)
+bool int4_packed_dp4a();  // Pascal sm_61/62 can consume packed INT4 without a global unpack buffer
 
 // Bytes of the largest block weight unpacked to INT8 (ffn_up_gate, [2 * 8192, 3072]).
 inline constexpr std::size_t kInt4UnpackBytes = std::size_t{2} * 8192 * 3072;

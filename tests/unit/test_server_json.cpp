@@ -142,7 +142,7 @@ TEST(ServerJson, EnumNamesAreThePipelines) {
     EXPECT_EQ(static_cast<int>(mi::planner::parse_attention(n.name)) + 1, static_cast<int>(n.value)) << n.name;
     EXPECT_EQ(mi::planner::attention_name(mi::planner::parse_attention(n.name)), n.name);
   }
-  EXPECT_EQ(i, 6);
+  EXPECT_EQ(i, MI_ATTENTION_Q8_DP4A + 1);
   i = 0;
   for (const auto& n : mi::server::kResizeNames) {
     EXPECT_EQ(static_cast<int>(n.value), i++);

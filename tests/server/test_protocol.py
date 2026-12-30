@@ -406,7 +406,7 @@ class CpuProtocolTest(ProtocolTestBase):
             r = self.server.call("load", {"model": missing, "tier": tier}, id="t%d" % i)
             self.assertError(r, "invalid_argument", "t%d" % i)
             self.assertIn("not found", r["error"]["message"])
-        for i, att in enumerate(("default", "exact", "q8_fp16", "q8_fp16_f32acc", "q8_fp8", "q8_fp8_f32acc")):
+        for i, att in enumerate(("default", "exact", "q8_fp16", "q8_fp16_f32acc", "q8_fp8", "q8_fp8_f32acc", "q8_dp4a")):
             r = self.server.call("load", {"model": missing, "tier": "high", "attention": att, "lora_strict": True},
                                  id="a%d" % i)
             self.assertError(r, "invalid_argument", "a%d" % i)
@@ -458,7 +458,7 @@ class CpuProtocolTest(ProtocolTestBase):
             for v in values:
                 self.assertError(self.server.call("generate", dict(base, **{key: v}), id=v), "no_engine", v)
         ds = os.path.join(self.tmp, "dataspace.safetensors")
-        write_dataspace(ds, [1000, 750, 500, 250])  # read by the pre-check: the step codes bound the steps
+        write_dataspace(ds, [1000, 750, 500, 250])
         ok = dict(base, sampler="dataspace", dataspace=ds, loras=[{"path": lora, "strength": 0.5}, {"path": lora}],
                   flow_multiplier=1.5, eta=0.5, s_noise=1.0, save_metadata=False, include_prompts=False,
                   preview_output=os.path.join(self.tmp, "p.png"), preview_every=2)
@@ -904,7 +904,7 @@ class CpuProtocolTest(ProtocolTestBase):
         self.assertEqual(r["tiers"], ["reference", "high"])
         self.assertEqual(set(r["tier_reasons"]), {"reference", "high", "turbo"})  # no auto, no certificates
         self.assertEqual(r["tier_reasons"]["reference"], "Reference tier: bf16 GEMMs, exact attention")
-        self.assertEqual(r["tier_reasons"]["high"], "High tier: bf16 GEMMs, 8-bit attention (q8_fp8; q8_fp16 on GPUs without FP8)")
+        self.assertEqual(r["tier_reasons"]["high"], "High tier: bf16 GEMMs, 8-bit attention required with a bf16 text encoder")
         self.assertIn("INT4", r["tier_reasons"]["turbo"])
         self.assertNotIn("control_kinds", r)
 

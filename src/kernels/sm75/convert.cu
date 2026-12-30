@@ -11,6 +11,7 @@
 #include <type_traits>
 
 #include "core/cuda_check.h"
+#include "kernels/sm60/sm60.h"
 #include "kernels/sm75/sm75.h"
 
 namespace mi::kernels::sm75 {
@@ -76,23 +77,32 @@ bool available() { return true; }
 
 bool needed(int major) { return major < 8; }
 
-bool fp16_weights() {
+int current_compute_major() {
   static std::atomic<int> cached[64];
   int device = 0;
   if (cudaGetDevice(&device) != cudaSuccess) {
     cudaGetLastError();
-    return false;
+    return 0;
   }
-  if (device < 0 || device >= 64) return false;
+  if (device < 0 || device >= 64) return 0;
   int major = cached[device].load(std::memory_order_relaxed);
   if (major == 0) {
     if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess) {
       cudaGetLastError();
-      return false;
+      return 0;
     }
     cached[device].store(major, std::memory_order_relaxed);
   }
-  return major < 8;
+  return major;
+}
+
+bool fp16_weights() {
+#if MOSSINFER_HAVE_SM60
+  const int major = current_compute_major();
+  return major == 6 || major == 7;
+#else
+  return turing();
+#endif
 }
 
 void convert_weight_inplace(Tensor& w, cudaStream_t stream) {
@@ -276,3 +286,13 @@ void convert_gemm_out_f32(void* out, bool out_f32, const float* acc, const float
 }
 
 }  // namespace mi::kernels::sm75
+
+namespace mi::kernels::sm60 {
+bool pascal() {
+#if MOSSINFER_HAVE_SM60
+  return sm75::current_compute_major() == 6;
+#else
+  return false;
+#endif
+}
+}  // namespace mi::kernels::sm60

@@ -18,9 +18,8 @@ using detail::kPreviewTaps;
 constexpr int kLatentChannels = 128;
 constexpr int kVaeChannels = 32;
 
-// The table travels as a __grid_constant__ kernel parameter (3.4 KB, within the 4 KB parameter limit): it stays in
-// the constant bank (no per-thread copy), needs no upload or synchronization, and all threads of a warp reading the same
-// coefficient is a broadcast.
+// The table travels as a kernel parameter (3.4 KB, within the 4 KB Pascal parameter limit). On sm_70+ use
+// __grid_constant__ to prevent a per-thread copy when indexing the table.
 struct Coefficients {
   float v[3][kPreviewFeatures];
 };
@@ -40,7 +39,11 @@ constexpr std::int64_t kMaxCols = std::int64_t{1} << 24;
 
 // One thread per H/8 pixel (y, x): out[y][x][:] = coef . [3x3 neighbourhood of the 32 unpacked channels, 1].
 __global__ void project_kernel(const float* __restrict__ z, int h, int w, float* __restrict__ out,
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
                                const __grid_constant__ Coefficients coef) {
+#else
+                               const Coefficients coef) {
+#endif
   const auto& c_coef = coef.v;
   const int h8 = 2 * h, w8 = 2 * w;
   const int x = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);

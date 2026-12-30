@@ -25,8 +25,11 @@ namespace mi::backend {
 #ifndef MOSSINFER_HAVE_SM70
 #define MOSSINFER_HAVE_SM70 0
 #endif
-inline constexpr int kMinComputeMajor = (MOSSINFER_HAVE_SM70 || MOSSINFER_HAVE_SM75) ? 7 : 8;
-inline constexpr int kMinComputeMinor = MOSSINFER_HAVE_SM70 ? 0 : (MOSSINFER_HAVE_SM75 ? 5 : 0);
+#ifndef MOSSINFER_HAVE_SM60
+#define MOSSINFER_HAVE_SM60 0
+#endif
+inline constexpr int kMinComputeMajor = MOSSINFER_HAVE_SM60 ? 6 : (MOSSINFER_HAVE_SM70 || MOSSINFER_HAVE_SM75) ? 7 : 8;
+inline constexpr int kMinComputeMinor = (MOSSINFER_HAVE_SM60 || MOSSINFER_HAVE_SM70) ? 0 : (MOSSINFER_HAVE_SM75 ? 5 : 0);
 
 // Release flavours, named by the CUDA major version of the toolkit they are built with.
 enum class Flavour { kNone, kCuda12, kCuda13 };

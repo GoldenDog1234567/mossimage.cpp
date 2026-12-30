@@ -3,7 +3,7 @@
 // exists on compute capability 7.x. Here we use CUTLASS 2.x OpClassSimt implicit GEMM (128x128x8 / 128x32x8, 0
 // workspace, BiasThenResidual) for both stride-1 and stride-2 fp32 convolutions, and descriptor-cached cuBLASLt fp32
 // slab attention for mid_attention, keeping handwritten SIMT fallbacks for unaligned test shapes and standalone
-// no-workspace attention_fp32 calls.
+// no-workspace attention_fp32 calls. Pascal keeps the vectorized SIMT convolutions and no-workspace attention.
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -15,6 +15,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 
 #include "core/cuda_check.h"
@@ -285,17 +286,24 @@ std::shared_ptr<const CachedLtMatmul> get_lt_matmul(cublasLtHandle_t lt, int dev
 }
 
 // ---------------------------------------------------------------- conv2d (NHWC, KRSC filters, stride 1, pad R/2)
-// One block: an 8x8 output tile of 32 output channels. Input channels are walked in groups of 8 through shared memory
-// (the input patch and the weights they multiply), each thread accumulating 2 pixels x 16 channels.
-constexpr int kTW = 8, kTH = 16, kTK = 32, kTC = 8;
-constexpr int kPX = kTW + 2, kPY = kTH + 2;
-constexpr int kConvThreads = 128;  // each thread computes two output pixels with the same weights
+// One block: an 8x16 tile of 32 output channels. Each thread reuses its weights across two pixels.
+constexpr int kTW = 8, kTH = 16, kTK = 32, kConvThreads = 128;
+constexpr int kVectorChannels = 16;
 
+// Full channel tiles stage both operands in 16-byte loads. The scalar path also covers RGB, partial
+// channel tiles and unaligned views. Neither path changes the order of the four fp32 accumulations.
+template <int R, bool Vector>
 __global__ void conv2d_f32_sm75(const float* __restrict__ x, const float* __restrict__ w,
-                                const float* __restrict__ bias, const float* __restrict__ residual,
-                                float* __restrict__ y, int H, int W, int C, int K, int R, int kb_count) {
-  __shared__ __align__(16) float xs[kPY * kPX * kTC];
-  __shared__ __align__(16) float ws[kTK * 9 * kTC];
+                                const float* __restrict__ bias, const float* residual, float* y,
+                                int H, int W, int C, int K, int kb_count) {
+  using Load = std::conditional_t<Vector, float4, float>;
+  constexpr int kTC = Vector ? kVectorChannels : 4;
+  constexpr int kWidth = Vector ? 4 : 1, kPacks = kTC / kWidth;
+  constexpr int kPX = kTW + R - 1, kPY = kTH + R - 1, kTaps = R * R;
+  __shared__ __align__(16) float xs[kPY * kPX][kTC];
+  // Neighbouring lanes read output channels 16 apart. Offset the second half by one row so the
+  // two broadcasts no longer compete for the same shared-memory banks.
+  __shared__ __align__(16) float ws[kTK * kTaps + 1][kTC];
   const int n = blockIdx.z / kb_count;
   const int kb = blockIdx.z % kb_count;
   const int ox0 = blockIdx.x * kTW, oy0 = blockIdx.y * kTH;
@@ -304,65 +312,58 @@ __global__ void conv2d_f32_sm75(const float* __restrict__ x, const float* __rest
   const int pixel = tid >> 1;      // 0..63; the second pixel is eight rows below
   const int cg = (tid & 1) * 16;   // first / second 16 output channels
   const int py = pixel / kTW, px = pixel % kTW;
-  float4 acc[2][16];
-#pragma unroll
-  for (int q = 0; q < 2; ++q) {
-#pragma unroll
-    for (int ch = 0; ch < 16; ++ch) acc[q][ch] = make_float4(0.f, 0.f, 0.f, 0.f);
-  }
+  const int cc = (tid % kPacks) * kWidth;
+  const int w_base = cg * kTaps + (tid & 1);
+  float4 acc[2][16]{};
 
+#pragma unroll 1
   for (int c0 = 0; c0 < C; c0 += kTC) {
-    for (int i = tid; i < kPY * kPX * kTC; i += kConvThreads) {
-      const int cc = i % kTC, p = i / kTC;
-      const int yy = p / kPX, xx = p % kPX;
-      const int gy = oy0 - pad + yy, gx = ox0 - pad + xx, gc = c0 + cc;
-      xs[i] = (gy >= 0 && gy < H && gx >= 0 && gx < W && gc < C)
-                  ? x[((static_cast<std::int64_t>(n) * H + gy) * W + gx) * C + gc]
-                  : 0.f;
+    const int gc = c0 + cc;
+#pragma unroll
+    for (int p = tid / kPacks; p < kPY * kPX; p += kConvThreads / kPacks) {
+      const int gy = oy0 - pad + p / kPX, gx = ox0 - pad + p % kPX;
+      const bool valid = gy >= 0 && gy < H && gx >= 0 && gx < W && (Vector || gc < C);
+      const auto idx = ((static_cast<std::int64_t>(n) * H + gy) * W + gx) * C + gc;
+      *reinterpret_cast<Load*>(&xs[p][cc]) = valid ? *reinterpret_cast<const Load*>(x + idx) : Load{};
     }
-    for (int i = tid; i < kTK * 9 * kTC; i += kConvThreads) {
-      const int cc = i % kTC, t = i / kTC, rs = t % 9, kk = t / 9;
-      const int kch = kb * kTK + kk, gc = c0 + cc;
-      // The tile holds 9 taps; a 1x1 filter (R = 1) has one, and reading the other 8 would run past the end of w.
-      ws[i] = (kch < K && gc < C && rs < R * R)
-                  ? w[(static_cast<std::int64_t>(kch) * R + rs / R) * R * C + (rs % R) * C + gc]
-                  : 0.f;
+#pragma unroll
+    for (int t = tid / kPacks; t < kTK * kTaps; t += kConvThreads / kPacks) {
+      const bool valid = Vector || (kb * kTK + t / kTaps < K && gc < C);
+      const auto idx = (static_cast<std::int64_t>(kb) * kTK * kTaps + t) * C + gc;
+      const int row = t + (t >= 16 * kTaps);
+      *reinterpret_cast<Load*>(&ws[row][cc]) = valid ? *reinterpret_cast<const Load*>(w + idx) : Load{};
     }
     __syncthreads();
-    // Four input channels at a time: one float4 shared load per (channel, tap) feeds four FMAs into each of the two
-    // pixels' float4 accumulators, so the weight tile is loaded for two output pixels at once.
-    for (int cc4 = 0; cc4 < kTC; cc4 += 4) {
-      if (c0 + cc4 + 3 < C) {
-        for (int r = 0; r < R; ++r) {
-          for (int s = 0; s < R; ++s) {
-            const float4 xv0 = *reinterpret_cast<const float4*>(&xs[((py + r) * kPX + (px + s)) * kTC + cc4]);
-            const float4 xv1 = *reinterpret_cast<const float4*>(&xs[((py + 8 + r) * kPX + (px + s)) * kTC + cc4]);
 #pragma unroll
-            for (int ch = 0; ch < 16; ++ch) {
-              const float4 wv = *reinterpret_cast<const float4*>(&ws[((cg + ch) * 9 + r * R + s) * kTC + cc4]);
-              acc[0][ch].x += xv0.x * wv.x;
-              acc[0][ch].y += xv0.y * wv.y;
-              acc[0][ch].z += xv0.z * wv.z;
-              acc[0][ch].w += xv0.w * wv.w;
-              acc[1][ch].x += xv1.x * wv.x;
-              acc[1][ch].y += xv1.y * wv.y;
-              acc[1][ch].z += xv1.z * wv.z;
-              acc[1][ch].w += xv1.w * wv.w;
-            }
+    for (int cc4 = 0; cc4 < kTC; cc4 += 4) {
+      if (Vector || c0 + cc4 + 3 < C) {
+#pragma unroll 1
+        for (int rs = 0; rs < kTaps; ++rs) {
+          const int p = (py + rs / R) * kPX + px + rs % R;
+          const float4 xv0 = *reinterpret_cast<const float4*>(&xs[p][cc4]);
+          const float4 xv1 = *reinterpret_cast<const float4*>(&xs[p + 8 * kPX][cc4]);
+#pragma unroll
+          for (int ch = 0; ch < 16; ++ch) {
+            const float4 wv = *reinterpret_cast<const float4*>(&ws[w_base + ch * kTaps + rs][cc4]);
+            acc[0][ch].x += xv0.x * wv.x;
+            acc[0][ch].y += xv0.y * wv.y;
+            acc[0][ch].z += xv0.z * wv.z;
+            acc[0][ch].w += xv0.w * wv.w;
+            acc[1][ch].x += xv1.x * wv.x;
+            acc[1][ch].y += xv1.y * wv.y;
+            acc[1][ch].z += xv1.z * wv.z;
+            acc[1][ch].w += xv1.w * wv.w;
           }
         }
       } else {
         for (int t = cc4; t < kTC && c0 + t < C; ++t) {
-          for (int r = 0; r < R; ++r) {
-            for (int s = 0; s < R; ++s) {
-              const float xv0 = xs[((py + r) * kPX + (px + s)) * kTC + t];
-              const float xv1 = xs[((py + 8 + r) * kPX + (px + s)) * kTC + t];
+          for (int rs = 0; rs < kTaps; ++rs) {
+            const int p = (py + rs / R) * kPX + px + rs % R;
 #pragma unroll
-              for (int ch = 0; ch < 16; ++ch) {
-                const float v = ws[((cg + ch) * 9 + r * R + s) * kTC + t];
-                acc[0][ch].x += xv0 * v;
-                acc[1][ch].x += xv1 * v;
-              }
+            for (int ch = 0; ch < 16; ++ch) {
+              const float v = ws[w_base + ch * kTaps + rs][t];
+              acc[0][ch].x += xs[p][t] * v;
+              acc[1][ch].x += xs[p + 8 * kPX][t] * v;
             }
           }
         }
@@ -379,7 +380,7 @@ __global__ void conv2d_f32_sm75(const float* __restrict__ x, const float* __rest
 #pragma unroll
     for (int ch = 0; ch < 16; ++ch) h[ch] = (acc[q][ch].x + acc[q][ch].y) + (acc[q][ch].z + acc[q][ch].w);
     const std::int64_t out_base = ((static_cast<std::int64_t>(n) * H + oy) * W + ox) * K;
-    if ((K & 3) == 0 && kb * kTK + cg + 16 <= K) {
+    if constexpr (Vector) {
       const int kch = kb * kTK + cg;
 #pragma unroll
       for (int ch = 0; ch < 16; ch += 4) {
@@ -495,8 +496,8 @@ void vae_conv2d(const Tensor& x, const Tensor& w, const Tensor& bias, const Tens
                 cudaStream_t stream) {
   if (x.numel() == 0 || y.numel() == 0) return;
   const int K = static_cast<int>(w.dim(0));
-  if (K >= 64 ? try_run_cutlass_conv<ConvUnityWide>(x, w, bias, residual, y, 1, stream)
-              : try_run_cutlass_conv<ConvUnityNarrow>(x, w, bias, residual, y, 1, stream)) {
+  if (turing() && (K >= 64 ? try_run_cutlass_conv<ConvUnityWide>(x, w, bias, residual, y, 1, stream)
+                           : try_run_cutlass_conv<ConvUnityNarrow>(x, w, bias, residual, y, 1, stream))) {
     return;
   }
   const int H = static_cast<int>(x.dim(1)), W = static_cast<int>(x.dim(2)), C = static_cast<int>(x.dim(3));
@@ -504,9 +505,14 @@ void vae_conv2d(const Tensor& x, const Tensor& w, const Tensor& bias, const Tens
   const int kb_count = (K + kTK - 1) / kTK;
   const dim3 grid(static_cast<unsigned>((W + kTW - 1) / kTW), static_cast<unsigned>((H + kTH - 1) / kTH),
                   static_cast<unsigned>(x.dim(0) * kb_count));
-  conv2d_f32_sm75<<<grid, kConvThreads, 0, stream>>>(
+  const auto aligned = [](const Tensor& t) { return reinterpret_cast<std::uintptr_t>(t.data) % alignof(float4) == 0; };
+  const bool full = C % kVectorChannels == 0 && K % kTK == 0 && aligned(x) && aligned(w) && aligned(bias) &&
+                    aligned(y) && (!residual || aligned(*residual));
+  const auto kernel = R == 3 ? (full ? conv2d_f32_sm75<3, true> : conv2d_f32_sm75<3, false>)
+                             : (full ? conv2d_f32_sm75<1, true> : conv2d_f32_sm75<1, false>);
+  kernel<<<grid, kConvThreads, 0, stream>>>(
       x.ptr<float>(), w.ptr<float>(), bias.ptr<float>(), residual != nullptr ? residual->ptr<float>() : nullptr,
-      y.ptr<float>(), H, W, C, K, R, kb_count);
+      y.ptr<float>(), H, W, C, K, kb_count);
   MI_CUDA_CHECK_LAUNCH();
 }
 
@@ -572,8 +578,8 @@ __global__ void conv2d_down_f32_sm75(const float* __restrict__ x, const float* _
 void vae_conv2d_down(const Tensor& x, const Tensor& w, const Tensor& bias, const Tensor& y, cudaStream_t stream) {
   if (x.numel() == 0 || y.numel() == 0) return;
   const int K = static_cast<int>(w.dim(0));
-  if (K >= 64 ? try_run_cutlass_conv<ConvStridedWide>(x, w, bias, nullptr, y, 2, stream)
-              : try_run_cutlass_conv<ConvStridedNarrow>(x, w, bias, nullptr, y, 2, stream)) {
+  if (turing() && (K >= 64 ? try_run_cutlass_conv<ConvStridedWide>(x, w, bias, nullptr, y, 2, stream)
+                           : try_run_cutlass_conv<ConvStridedNarrow>(x, w, bias, nullptr, y, 2, stream))) {
     return;
   }
   const int H = static_cast<int>(x.dim(1)), W = static_cast<int>(x.dim(2)), C = static_cast<int>(x.dim(3));

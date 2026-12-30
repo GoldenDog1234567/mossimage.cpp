@@ -170,7 +170,8 @@ DitIoDecision choose_dit_load_io(const DitIoInputs& in) {
 namespace {
 
 // The enums share their order (static_asserts): planner / moss_dit attention modes.
-static_assert(static_cast<int>(planner::AttentionMode::kQ8Fp8F32Acc) == static_cast<int>(moss_dit::AttentionMode::kQ8Fp8F32Acc) &&
+static_assert(static_cast<int>(planner::AttentionMode::kQ8Dp4a) == static_cast<int>(moss_dit::AttentionMode::kQ8Dp4a) &&
+              static_cast<int>(planner::AttentionMode::kQ8Fp8F32Acc) == static_cast<int>(moss_dit::AttentionMode::kQ8Fp8F32Acc) &&
               static_cast<int>(planner::AttentionMode::kQ8Fp16) == static_cast<int>(moss_dit::AttentionMode::kQ8Fp16) &&
               static_cast<int>(planner::AttentionMode::kExact) == 0 && static_cast<int>(moss_dit::AttentionMode::kExact) == 0);
 moss_dit::AttentionMode dit_attention(planner::AttentionMode a) { return static_cast<moss_dit::AttentionMode>(a); }
@@ -962,11 +963,13 @@ Pipeline::Impl::CallModels Pipeline::Impl::setup_models(const Request& req, Resu
     // Quality tier from what is loaded, before anything heavy (its refusals throw std::invalid_argument here, ahead of
     // the LoRA files too). The lossy accelerators are an explicit speed opt-in: the tier is resolved without them.
     const std::filesystem::path te_file = tes.model ? tes.path : std::filesystem::path();
-    // sm_7x: the caller's unset attention resolves to exact instead of an 8-bit default. Volta has no 8-bit attention
-    // kernel; Turing's q8_fp16 (kernels/sm75/attention_q8_sm75.cu) runs when asked for, but is no faster than exact
-    // there (Turing's INT8 MMA does the fp16 MMA's MACs per instruction), so it is never the default. Keyed on the
-    // device, not on the kernels' availability: an sm_80+ build without them (MOSSINFER_ONLY) still refuses, as before.
-    const bool exact_when_no_q8 = kernels::sm75::turing();
+    // Pre-Ampere: unset attention resolves to exact. Pascal's q8_dp4a and Turing's q8_fp16 require explicit opt-in;
+    // Volta has no 8-bit attention kernel. Keyed on the device: an sm_80+ build without its kernels (MOSSINFER_ONLY)
+    // still refuses, as before.
+    const bool exact_when_no_q8 = kernels::sm75::fp16_weights();
+    if (m.options.bf16_fast && exact_when_no_q8) {
+      throw NotSupportedError("bf16_fast (2-level FP16) requires an Ampere or newer GPU (sm_80+)");
+    }
     const bool attention_given = m.options.attention.has_value();
     const auto supported = [&](planner::AttentionMode mode) {
       if (exact_when_no_q8 && !attention_given && planner::is_q8(mode)) return false;
@@ -977,13 +980,13 @@ Pipeline::Impl::CallModels Pipeline::Impl::setup_models(const Request& req, Resu
     // lora_placement side_branch") does not exist on Turing: refuse here with what does work.
     if (lora_requested && exact_when_no_q8 && src.precision == planner::Precision::kInt4) {
       throw std::invalid_argument(
-          "runtime LoRAs cannot run on the turbo tier on sm_7x: its INT4 ConvRot weights have no merge path and Turing "
-          "has no LoRA side-branch kernels; use tier high (INT8 ConvRot) or tier reference");
+          "runtime LoRAs cannot run on the turbo tier on pre-Ampere GPUs: INT4 ConvRot weights have no merge path "
+          "and LoRA side branches need sm_80+; use tier high (INT8 ConvRot) or tier reference");
     }
     r.tier = planner::resolve_tier(m.options.tier, m.options.attention, src.precision, supported,
                                    tes.precision != qwen35_text::Precision::kBF16,
                                    src.precision == planner::Precision::kNvfp4 && kernels::nvfp4::available(),
-                                   exact_when_no_q8, m.options.bf16_fast && !exact_when_no_q8);
+                                   exact_when_no_q8, m.options.bf16_fast);
     if (lora_requested) r.tier.reason += "; runtime LoRAs active";
     if (req.accel.step_cache_on()) {
       // An unset threshold takes the model's default (0.02 on the base model, told apart by its DiT's input embedder:
@@ -1284,8 +1287,9 @@ Pipeline::Impl::Planned Pipeline::Impl::plan_call(const CallModels& models, cons
   }
   in.caps.dit_host_pinned = true;
   in.caps.int4_mma_native = moss_dit::int4_mma_native();
+  in.caps.int4_packed_dp4a = moss_dit::int4_packed_dp4a();
   in.caps.nvfp4_native = src.precision == planner::Precision::kNvfp4 && kernels::nvfp4::available();
-  in.caps.bf16_fast = m.options.bf16_fast && !kernels::sm75::turing();
+  in.caps.bf16_fast = m.options.bf16_fast;
   if (m.lora_stack) {
     for (int bi = 0; bi < moss_dit::kLayers; ++bi) {
       if (moss_dit::MossDit::block_has_merges(*m.lora_stack, bi)) in.caps.dit_file_source = false;
@@ -1549,32 +1553,28 @@ void Pipeline::Impl::explain_control(const Request::Control& control, Result& r)
                         "): " + (inputs.empty() ? std::string("no images (zero control latents)") : inputs) + ".";
 }
 
-// Features that still need sm_80+ kernels are refused on Turing before anything is planned, read or uploaded (by
+// Features that still need sm_80+ kernels are refused before anything is planned, read or uploaded (by
 // Pipeline::run, and by a Session for its options and every run's spec): control adapters (a LoRA with a replacement
-// embedding, fused into the block GEMMs). The VAE encoder runs on Turing (fp32 SIMT), and runtime LoRAs are merged at
+// embedding, fused into the block GEMMs). The pre-Ampere VAE encoder runs in fp32, and runtime LoRAs are merged at
 // load (Pipeline::run sets the placement).
-void detail::force_lora_merge_on_sm7x(Request& req) {
+void detail::force_legacy_lora_merge(Request& req) {
   // The load-time merge runs in bf16 and the fp16 conversion follows it, as for the bf16 bundle.
-  if (kernels::sm75::turing() && !req.loras.empty()) req.lora_placement = lora::Placement::kMerge;
+  if (kernels::sm75::fp16_weights() && !req.loras.empty()) req.lora_placement = lora::Placement::kMerge;
 }
 
-void detail::refuse_unsupported_on_sm7x(const Request& req) {
-  if (!kernels::sm75::turing()) return;
-  // The VAE encoder runs on Turing (fp32 SIMT convs, the same kernels as the decoder), so img2img, inpainting,
-  // reference images and the hires fix all work. Runtime LoRAs are merged into the weights instead of the sm_80+ fused
-  // side branches (Pipeline::run sets the placement); control adapters still need the fused LoRA path.
-  if (req.control.enabled()) {
-    throw NotSupportedError("control adapters are LoRAs and need sm_80+ GEMM kernels; this sm_7x build cannot run them");
+void detail::check_legacy_features(const Request& req) {
+  if (req.control.enabled() && kernels::sm75::fp16_weights()) {
+    throw NotSupportedError("control adapters need sm_80+ GEMM kernels");
   }
 }
 // generate(), or with `preload` the same up to the plan and the arena, then the loads of the models the plan keeps.
 Result Pipeline::run(const Request& request, const GenerateControl& control, bool preload) {
   Impl& m = *impl_;
   Request req = request;
-  force_lora_merge_on_sm7x(req);
+  force_legacy_lora_merge(req);
   check_user_paths(m.options, req);
   validate(req);
-  refuse_unsupported_on_sm7x(req);
+  check_legacy_features(req);
   Result r;
   r.tier.tier = m.options.tier;  // what a run cancelled before the tier is resolved reports
   Timings& tm = r.timings;

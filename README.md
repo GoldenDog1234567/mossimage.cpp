@@ -7,9 +7,11 @@ Version 2.4.0. The primary target is the official MOSS-Image Base and SFT models
 ## Capabilities
 
 - **Generation and editing:** text-to-image, img2img, inpainting, hires fix, reference-image editing (`moss-edit-lora` edit adapters, including baking into INT8 DiTs via `moss-infer quantize --lora`), Qwen3.5 vision-tower references (C API and `moss-server`), and colour/depth control adapters.
-- **Quality tiers:** `reference` (bf16, exact), `high` (loaded DiT GEMMs with 8-bit attention; `--bf16-fast` accelerates unquantized bf16 DiTs via 2-level FP16 on `sm_80+`, 1.41× faster on RTX 5090 at 29.05 dB PSNR) and `turbo` (4-bit DiT: INT4 ConvRot, or NVFP4 on RTX 50). An INT8 DiT with `high` is the everyday choice: 2.5× the bf16 speed on an RTX 5090, in 40 % less VRAM ([performance](docs/integration.md#performance)). Under `max_speed`, GPUs with sufficient VRAM keep the Qwen3.5-9B text encoder resident in VRAM (`18 ms` warm encode, 0 GiB pinned host RAM, bit-identical).
+- **Quality tiers:** `reference` (bf16, exact), `high` (INT8 or bf16 DiT; all-bf16 weights require 8-bit attention or `--bf16-fast`) and `turbo` (4-bit DiT: INT4 ConvRot, or NVFP4 on RTX 50). `--bf16-fast` accelerates unquantized bf16 DiTs via 2-level FP16 on `sm_80+` (1.41× faster on RTX 5090 at 29.05 dB PSNR). An INT8 DiT with `high` is the everyday choice: 2.5× the bf16 speed on an RTX 5090, in 40 % less VRAM ([performance](docs/integration.md#performance)). Under `max_speed`, GPUs with sufficient VRAM keep the Qwen3.5-9B text encoder resident in VRAM (`18 ms` warm encode, 0 GiB pinned host RAM, bit-identical).
 - **Adapters and accelerators:** runtime LoRAs (PEFT, kohya, LyCORIS LoHa/LoKr, full deltas), few-step distill bundles, and opt-in lossy accelerators (`fbcache` step cache, CFG truncation; [docs/accelerators.md](docs/accelerators.md)).
 - **Integration surfaces:** `moss-infer` CLI, `libmossinfer` C library ([docs/c-api.md](docs/c-api.md)) and `moss-server` JSON-lines sidecar ([docs/server-protocol.md](docs/server-protocol.md)). Upgrading from 1.x: [migration](docs/integration.md#migrating-from-1x).
+
+This branch adds [Pascal CUDA kernels](docs/sm60.md).
 
 ```sh
 moss-infer generate --model MOSS-Image/sft --dit moss_image_sft_int8_convrot.safetensors --tier high \
@@ -25,6 +27,7 @@ Prebuilt packages (with `SHA256SUMS`) are published on [GitHub Releases](https:/
 | NVIDIA Ampere+ (`sm_80`, `sm_89`, `sm_120`) | Linux & Windows, CUDA 12 / 13 (`linux-cuda13`, `linux-cuda12`, `windows-msvc-cuda13`, `windows-msvc-cuda12`) | Primary: all tiers (`reference`, `high`, `turbo`; NVFP4 on RTX 50), editing, vision references, control adapters, LoRAs | [docs/integration.md](docs/integration.md#support-status) |
 | NVIDIA Turing (`sm_75`, e.g. RTX 20xx / T4) | Windows CUDA 13 (`windows-msvc-cuda13-sm75`), or any preset with `-DMOSSINFER_SM75=ON` | All three tiers (fp16/INT8 GEMMs, `sm_75` exact attention; unset attention resolves to `exact`), img2img, inpainting, reference images, hires fix, merged LoRAs | [docs/sm75.md](docs/sm75.md) |
 | NVIDIA Volta (`sm_70`, Tesla V100) | Linux CUDA 12 (`linux-cuda12-sm70`, `-DMOSSINFER_SM70=ON`) | All three tiers (fp16 exact attention, exact INT8 accumulation; unset attention resolves to `exact`), img2img, inpainting, reference images, hires fix, merged LoRAs | [docs/sm70.md](docs/sm70.md) |
+| NVIDIA Pascal (`sm_60/61/62`, GTX 10 series, P100, P104) | Build this branch with Linux CUDA 12 (`linux-cuda12-sm60`, `-DMOSSINFER_SM60=ON`) | All three tiers, `exact` by default. On `sm_61/62`: packed INT4 and optional `--attention q8_dp4a` for `high` and `turbo` (changes the image) | [docs/sm60.md](docs/sm60.md) |
 | AMD ROCm 7 (Linux) | `moss-infer-hip` (`gfx1100`, `gfx1200`, `gfx1201`; validated on RX 9060 XT) | Standalone txt2img at `reference` tier (bf16) | [docs/hip.md](docs/hip.md) |
 | Other GPUs (AMD, Intel, older NVIDIA) | `moss-infer-vulkan` (Linux & Windows) | Standalone Vulkan backend: bf16 and INT8 ConvRot DiTs, `coop-f16` VAE, exact tiled decode, img2img/inpainting, merged LoRAs, and 6 samplers | [docs/vulkan.md](docs/vulkan.md) |
 
@@ -52,9 +55,11 @@ Lowest VRAM against normal use at 1024×1024. `min_memory` streams the DiT and c
 - [docs/accelerators.md](docs/accelerators.md): opt-in lossy accelerators (`fbcache`, CFG truncation).
 - [docs/sm75.md](docs/sm75.md) / [docs/sm75-quantization.md](docs/sm75-quantization.md): Turing (`sm_75`) support, quantized tiers and RTX 2080 Ti benchmarks.
 - [docs/sm70.md](docs/sm70.md): Volta (Tesla V100, `sm_70`) CUDA 12 build, exact INT8 accumulation, validation and performance.
+- [docs/sm60.md](docs/sm60.md): Pascal CUDA 12 build, low-memory generation and DP4A benchmarks.
 - [docs/hip.md](docs/hip.md): `moss-infer-hip`, the ROCm 7 backend for AMD GPUs on Linux.
 - [docs/vulkan.md](docs/vulkan.md): `moss-infer-vulkan`, the Vulkan fallback for GPUs the CUDA engine does not support.
 - [CONTRIBUTING.md](CONTRIBUTING.md): build presets, testing, commit conventions and pull request guidelines.
+- The independent Flask WebUI lives in the sibling `../webui` directory in this checkout. See `../webui/README.md` for setup and ComfyUI model discovery.
 
 ## Build from source
 
@@ -65,7 +70,7 @@ cmake --preset linux-cuda13 && cmake --build --preset linux-cuda13
 CUDA_VISIBLE_DEVICES="" ctest --preset linux-cuda13 -L '^cpu$'
 ```
 
-Other release presets: `linux-cuda12`, `linux-cuda12-sm70`, `windows-msvc-cuda13`, `windows-msvc-cuda13-sm75`, `windows-msvc-cuda12` ([docs/integration.md](docs/integration.md#getting-the-binaries)); development presets: `dev`, `dev-sccache` ([CONTRIBUTING.md](CONTRIBUTING.md)). The standard presets remain Ampere-or-newer.
+Other release presets: `linux-cuda12`, `linux-cuda12-sm60`, `linux-cuda12-sm70`, `windows-msvc-cuda13`, `windows-msvc-cuda13-sm75`, `windows-msvc-cuda12` ([docs/integration.md](docs/integration.md#getting-the-binaries)); development presets: `dev`, `dev-sccache` ([CONTRIBUTING.md](CONTRIBUTING.md)). The standard presets remain Ampere-or-newer.
 
 ## Supported models
 

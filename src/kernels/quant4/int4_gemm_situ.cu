@@ -37,6 +37,9 @@ void int4_gemm_situ_glu(const Int4Operands& op, __nv_bfloat16* out, std::int64_t
                                     std::to_string(ldo));
   }
   if (p.m == 0) return;
+#if MOSSINFER_HAVE_SM60
+  if (detail::pascal_tile(name, tile)) return sm60::int4_gemm_situ_glu(op, out, ldo, stream);
+#endif
   detail::with_tile(detail::resolve_tile(tile, p),
                     [&](auto cfg) { detail::situ_glu<decltype(cfg)>(p, op, out, ldo, stream); });
 }

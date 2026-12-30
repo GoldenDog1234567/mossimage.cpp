@@ -112,6 +112,7 @@ The weights load on the first `mi_generate()`, or earlier with `mi_engine_preloa
 | `certificate_dirs`, `certificate_dirs_count` | NULL, 0 | reserved since 2.0: ignored, neither read nor checked |
 | `dit_direct_io` | `MI_DIRECT_IO_AUTO` | how the DiT's load reads its files when `direct_io` is 0 (below) |
 | `te_host_pin` | `MI_TE_HOST_PIN_AUTO` | whether a host-resident text encoder may hold a pinned copy (`MI_CAP_TE_HOST_PIN`, below) |
+| `bf16_fast` | 0 | 1: use two-level FP16 for bf16 DiT block GEMMs (`MI_CAP_BF16_FAST`, sm_80+, `HIGH`). This is approximate and can change the image. |
 
 The three sizes (`vram_budget_bytes`, `vram_reserve_bytes`, `host_ram_budget_bytes`) share one range rule: 0, or a value in [1 MiB, 1 TiB]. Anything else fails `mi_engine_create()` with `MI_ERR_INVALID_ARGUMENT`, naming the field.
 
@@ -147,10 +148,10 @@ The caller chooses the tier; the engine runs it or refuses it. The loaded weight
 |---|---|
 | `AUTO` (0) | reserved since 2.0: refused by `mi_engine_create()` (`MI_ERR_INVALID_ARGUMENT`, the message names the choices) |
 | `REFERENCE` (1) | the DiT's bf16 GEMMs with exact attention. Refused for a quantized DiT or text encoder file and for an 8-bit `attention`. |
-| `HIGH` (2) | the loaded DiT's GEMMs (INT8 or bf16) with 8-bit attention, or exact attention where the build has no 8-bit kernel (sm_75). Refused for a 4-bit DiT, and for a bf16 DiT with exact attention (that is `REFERENCE`). |
-| `TURBO` (3) | a 4-bit DiT file (`dit_file`: INT4 ConvRot, or NVFP4 on an RTX 50) with 8-bit attention (exact where the build has no 8-bit kernel, e.g. sm_75). Refused for any other DiT. |
+| `HIGH` (2) | the loaded DiT's GEMMs (INT8 or bf16) with 8-bit or exact attention. Refused for a 4-bit DiT, and for all-bf16 weights with exact attention unless `bf16_fast` is enabled. |
+| `TURBO` (3) | a 4-bit DiT file (`dit_file`: INT4 ConvRot, or NVFP4 on an RTX 50) with 8-bit or exact attention. Refused for any other DiT. |
 
-`HIGH` and `TURBO` default to `Q8_FP8` where the GPU has FP8 tensor cores (compute capability 8.9 and later), else `Q8_FP16`; `attention` overrides it. Capability refusals stay: an NVFP4 DiT needs FP4 tensor cores (`MI_ERR_MODEL` on other GPUs), an 8-bit `attention` the GPU or build cannot run is refused, and so are `HIGH` and `TURBO` on a GPU or build without any 8-bit kernel unless `attention` is `EXACT` — except that an **unset** `attention` there resolves to `EXACT` (sm_75), and the tier result and the report say so. `mi_result_tier()` and the report say what ran.
+`HIGH` and `TURBO` default to `Q8_FP8` where the GPU has FP8 tensor cores (compute capability 8.9 and later), `Q8_FP16` on other Ampere or newer GPUs, and `EXACT` on pre-Ampere GPUs. `attention` overrides it. An explicitly requested kernel the GPU or build cannot run is refused. An NVFP4 DiT needs FP4 tensor cores (`MI_ERR_MODEL` on other GPUs). `mi_result_tier()` and the report say what ran.
 
 | `mi_attention` | Pipeline name |
 |---|---|
@@ -160,6 +161,7 @@ The caller chooses the tier; the engine runs it or refuses it. The loaded weight
 | `Q8_FP16_F32ACC` (3) | `q8_fp16_f32acc` |
 | `Q8_FP8` (4) | `q8_fp8` |
 | `Q8_FP8_F32ACC` (5) | `q8_fp8_f32acc` |
+| `Q8_DP4A` (6) | `q8_dp4a` — optional Pascal sm_61/62 INT8 Q/K with FP32 softmax and accumulation, CUDA 12 `MOSSINFER_SM60` build only |
 
 What each tier, mode and budget costs and gives: [integration.md, Performance](integration.md#performance).
 
@@ -172,9 +174,9 @@ A launcher can load the models before the first generation, and free the GPU wit
 - the DiT, as the plan keeps it. When the plan parks the DiT for the text encoder, it is not loaded: a generation that encodes a new prompt would evict it first. `MI_TEXT_PRELOAD_NOTE` says so;
 - the VAE decoder, and the VAE encoder of a request that encodes an image (an init image below strength 1 or with a mask, control images, or a hires fix);
 - the request's LoRAs and control adapter;
-- a host-resident text encoder's copy (an encoder streamed from its files has nothing to keep).
+- a host-resident text encoder's copy. A VRAM-resident text encoder loads on the first prompt that needs encoding.
 
-The request is planned as `mi_generate()` plans it: size, steps, CFG, LoRAs, control adapter, and the prompt's length, which sizes the workspaces. `params` NULL means the defaults. A NULL or blank prompt is allowed here only, and plans for a short prompt. `mi_gen_params_validate()` checks a generation's request and so requires a prompt: validate a preload request as a copy with a stand-in prompt. Everything else is checked as for `mi_generate()`, with the same failures. The embedding cache is not consulted: the text encoder is planned as for a new prompt. A following `mi_generate()` of a request like it loads nothing (`mi_memory_stats.dit_loads` 0) and gives the same image bits as without the preload.
+The request is planned as `mi_generate()` plans it: size, steps, CFG, LoRAs, control adapter, and the prompt's length, which sizes the workspaces. `params` NULL means the defaults. A NULL or blank prompt is allowed here only, and plans for a short prompt. `mi_gen_params_validate()` checks a generation's request and so requires a prompt: validate a preload request as a copy with a stand-in prompt. Everything else is checked as for `mi_generate()`, with the same failures. The embedding cache is not consulted: the text encoder is planned as for a new prompt. A following `mi_generate()` with the same plan reuses the preloaded DiT (`mi_memory_stats.dit_loads` 0) if it stayed resident, and gives the same image bits as without the preload.
 - It occupies the engine like a generation: `MI_ERR_BUSY` while a job runs, and `mi_cancel()` stops it between models and DiT weight groups. It then returns `MI_CANCELLED` with a result. The engine stays usable and keeps what was loaded before the cancel; a DiT whose load was cancelled is dropped.
 - `params`' callbacks run on the calling thread. The plan callback runs once, after planning and before any load. Then the progress callback runs before each load step, also for a model that is already resident, with `step` 0 and `total_steps` 0, in this order: `MI_PHASE_TEXT_ENCODER` before a host-resident text encoder's copy, `MI_PHASE_DECODE` before the VAE encoder of a request that encodes an image, `MI_PHASE_DIT_LOAD` before the DiT, `MI_PHASE_DECODE` before the VAE decoder. A step the plan skips reports nothing; `MI_PHASE_DENOISE` never comes, and there is no preview. `fraction` and `eta_seconds` cover these load steps. A `mi_cancel()` from a callback stops the preload before that step (`MI_CANCELLED`).
 - `result` may be NULL. Otherwise it receives the preload's result on `MI_OK` and `MI_CANCELLED`: the plan, the tier, the timings and memory, `mi_result_dit_load()` and `MI_TEXT_PRELOAD_NOTE`. It has no image and `steps_run` 0. Release it with `mi_result_free()`.
@@ -539,7 +541,7 @@ The kinds, in the order they are tried: `MI_FILE_KIND_CONTROL_ADAPTER` (a widene
 | `kind`, `loadable` | the role, and whether its loader accepts the file. What depends on the request or the GPU comes later: a control image's kind, a LoRA merge on INT4 weights, NVFP4's compute capability 12.0. |
 | `file_bytes`, `tensor_count` | the file's size and its header's tensors (0 when the header cannot be read) |
 | `precision` | a loadable DiT: `BF16`, `INT8`, `W4A4` or `NVFP4` (as `mi_tier_info.dit_precision` reports it after a run); a text encoder: `BF16`, `INT8` or `W4A8` |
-| `tiers` | a loadable DiT: bit `1u << tier` for each `mi_tier` that `mi_generate()` accepts with it: `planner::resolve_tier()`'s verdict, the same call generate makes, with the bundle's bf16 text encoder and no explicit `attention`. Every GPU the engine supports runs an 8-bit attention kernel, so the bits hold on each of them; an NVFP4 DiT is judged for an RTX 50 with this build's kernels (`TURBO` only; a build without them refuses it). Bit 0 (`AUTO`) is never set. `mi_file_report_tier_reason(report, tier)` gives what the tier runs (e.g. `High tier: INT8 ConvRot GEMMs, 8-bit attention (q8_fp8; q8_fp16 on GPUs without FP8)`, with `(RTX 50 only)` for an NVFP4 file) or why it is refused. |
+| `tiers` | a loadable DiT: bit `1u << tier` for each compatible `mi_tier`, assuming the bundle's bf16 text encoder and available 8-bit attention. An NVFP4 DiT is judged for an RTX 50 with this build's kernels (`TURBO` only). Bit 0 (`AUTO`) is never set. `mi_file_report_tier_reason(report, tier)` explains the decision. Inspection is GPU-independent: use `mi_check()` to validate the actual device and attention setting. For example, `HIGH` with all-bf16 weights on Pascal sm_61/62 requires explicit `Q8_DP4A`; use `REFERENCE` for exact attention. |
 | `lora_rank`, `lora_adapters`, `lora_unknown_keys` | a LoRA or a control adapter's LoRA part, as the LoRA stack reads it: the largest low-rank rank (0 for LoHa / LoKr / full deltas only), the adapters on the DiT and the tensors not applied (as in `mi_lora_report`) |
 | `control_kind_count` | a control adapter's kinds; `mi_file_report_control_kind(report, i)` gives each in channel order: the strings `mi_control_image.kind` takes |
 
@@ -652,6 +654,9 @@ mi_session_close(engine);
 | `MI_CAP_COMPONENTS` | 0x40000 | set | the [component API](#component-api): `mi_session_*`, `mi_encode_text()`, `mi_conditioning_*`, `mi_run_*`, `mi_denoise_step()`, `mi_vae_*`, `mi_schedule()`, `mi_sampler_prediction()`, `mi_initial_noise()`, `mi_image_resize()`, `MI_TEXT_COMPONENT_NOTE` |
 | `MI_CAP_REFERENCE_IMAGES` | 0x80000 | set | [reference images](#reference-images) of edit adapters: `mi_gen_params.reference_images` / `reference_max_edge`, `MI_TEXT_REFERENCES`, `MI_MESSAGE_REFERENCE_WARNING` |
 | `MI_CAP_CHECK` | 0x100000 | set | [`mi_check()`](#check) and the `mi_check_report_*` accessors; the plan JSON's `"estimate"` |
+| `MI_CAP_VISION_REFERENCES` | 0x200000 | set | [vision references](#vision-references) in the text encoder |
+| `MI_CAP_VISION_GUIDANCE` | 0x400000 | set | vision reference weights and step windows |
+| `MI_CAP_BF16_FAST` | 0x800000 | set | `mi_engine_params.bf16_fast`: two-level FP16 acceleration on sm_80+ |
 
 `MI_CAP_TIERS` covers `TURBO` as well. `mi_engine_params.dit_direct_io` has no bit of its own: it comes with the 160-byte `mi_engine_params`, which every library with `MI_CAP_PRELOAD` accepts.
 

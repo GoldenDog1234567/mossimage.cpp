@@ -219,12 +219,12 @@ inline void check_user_paths(const PipelineOptions& o, const Request& r) {
   for (const lora::LoraSpec& l : r.loras) util::check_user_path(l.path, "loras");
 }
 
-// On a Volta or Turing device: throws NotSupportedError for what still needs sm_80+ kernels (pipeline.cpp). No-op elsewhere.
-void refuse_unsupported_on_sm7x(const Request& req);
+// On pre-Ampere devices: throws NotSupportedError for what still needs sm_80+ kernels (pipeline.cpp).
+void check_legacy_features(const Request& req);
 
-// On a Volta or Turing device, runtime LoRAs are merged into the weights at load: the side branches are fused into
+// On pre-Ampere devices, runtime LoRAs are merged into the weights at load: the side branches are fused into
 // sm_80+ CUTLASS GEMMs. Sets req.lora_placement to kMerge there (Pipeline::run and every Session run); no-op elsewhere.
-void force_lora_merge_on_sm7x(Request& req);
+void force_legacy_lora_merge(Request& req);
 
 inline moss_dit::SkipSet skip_set(const std::vector<int>& layers) {
   moss_dit::SkipSet s;
@@ -342,10 +342,10 @@ struct EncoderSource {
   std::size_t persistent = 0;
 };
 
-// Transfer rates of this machine (P4b), measured in ~0.2 s: pinned host -> device (best of 4 copies), and the weight
-// files -> pinned host memory with the DiT streamer's 4 readers over one DiT block (the better of two passes after a
-// first one: page cache; the first pass counts as a cold read only when clearly slower). Throws on CUDA errors (e.g. no room for its buffers); I/O
-// errors leave the defaults.
+// Transfer rates of this machine (P4b): pinned host -> device (best of 4 copies), and the weight files -> pinned
+// host memory with the DiT streamer's 4 readers over a sample of one block. The better of two passes after the
+// first measures the page cache; the first counts as a cold read only when clearly slower. Throws on CUDA errors;
+// I/O errors leave the defaults.
 inline planner::HardwareProfile probe_hardware(const weights::ModelIndex& index, cudaStream_t stream) {
   planner::HardwareProfile hw;
   constexpr std::size_t kSlice = std::size_t{16} << 20;
@@ -381,14 +381,24 @@ inline planner::HardwareProfile probe_hardware(const weights::ModelIndex& index,
   const weights::WeightGroup* g = index.find_group(weights::Component::kTransformer, "block.21");
   if (g == nullptr || g->tensors.empty()) return hw;
   try {
-    // One file's contiguous span of the group (all of it unless the group straddles a shard boundary).
-    const std::uint32_t file = g->tensors.front().file;
-    std::uint64_t begin = std::numeric_limits<std::uint64_t>::max(), end = 0;
+    // Both indexes order tensors by (file, offset). Sample the longest contiguous run, not the span from the
+    // first scale to the last matrix: in dtype-sorted files the gap can contain gigabytes of unrelated layers.
+    std::uint32_t file = 0, run_file = 0;
+    std::uint64_t begin = 0, size = 0, run_begin = 0, run_end = 0;
     for (const auto& t : g->tensors) {
-      if (t.file != file) continue;
-      begin = std::min(begin, t.offset);
-      end = std::max(end, t.offset + t.nbytes);
+      if (t.file != run_file || t.offset != run_end) {
+        run_file = t.file;
+        run_begin = t.offset;
+      }
+      run_end = t.offset + t.nbytes;
+      if (run_end - run_begin > size) {
+        file = run_file;
+        begin = run_begin;
+        size = run_end - run_begin;
+      }
     }
+    if (size == 0) return hw;
+    const std::uint64_t end = begin + std::min<std::uint64_t>(size, kSlice * kReaders);
     weights::ReaderCache readers(index, false);
     const weights::FileReader& f = readers.get(file);
     const auto pass = [&] {
@@ -404,9 +414,8 @@ inline planner::HardwareProfile probe_hardware(const weights::ModelIndex& index,
           threads.emplace_back([&, r] {
             try {
               std::byte* dst = static_cast<std::byte*>(host.p) + static_cast<std::size_t>(r) * kSlice;
-              for (std::uint64_t o = begin + static_cast<std::uint64_t>(r) * kSlice; o < end; o += kSlice * kReaders) {
-                f.read_at(o, dst, static_cast<std::size_t>(std::min<std::uint64_t>(kSlice, end - o)));
-              }
+              const std::uint64_t o = begin + static_cast<std::uint64_t>(r) * kSlice;
+              if (o < end) f.read_at(o, dst, static_cast<std::size_t>(std::min<std::uint64_t>(kSlice, end - o)));
             } catch (...) {
               std::lock_guard<std::mutex> lock(mu);
               error = std::current_exception();
@@ -1037,13 +1046,13 @@ struct Pipeline::Impl {
     return *c;
   }
 
-  // The block path for this call: options.block_path unless the fused GEMMs failed their self-check. sm_75 never runs
-  // the fused route: the fused bf16 CUTLASS GEMMs need sm_80 tensor cores (and the fp16 GEMM path takes fp16 weights),
+  // The block path for this call: options.block_path unless the fused GEMMs failed their self-check. Pre-Ampere GPUs
+  // run the fp16 GEMM path, because fused bf16 CUTLASS GEMMs need sm_80 tensor cores,
   // so the blocks run op by op there, said so instead of letting the self-check fail with a kernel-image error.
   moss_dit::BlockPath block_path(std::string& note) {
     if (options.block_path == moss_dit::BlockPath::kOpByOp) return options.block_path;
-    if (kernels::sm75::turing()) {
-      note = "sm_7x: DiT blocks run op by op (the fused bf16 CUTLASS GEMMs need sm_80+ tensor cores)";
+    if (kernels::sm75::fp16_weights()) {
+      note = "DiT blocks run op by op (the fused bf16 CUTLASS GEMMs need sm_80+ tensor cores)";
       return moss_dit::BlockPath::kOpByOp;
     }
     const moss_dit::FusedCheck c = check_fused();
@@ -1206,7 +1215,7 @@ struct Pipeline::Impl {
                   Timings& tm, DitLoadReport& load, const lora::LoraStack* merges, const std::string& merge_key) {
     stack_need += moss_dit::MossDit::stream_workspace_bytes(*src.index, residency);
     const bool same = dit && dit_src == &src && dit->residency() == residency && dit_merge_key == merge_key &&
-                      dit->fp16_2lvl() == (options.bf16_fast && !kernels::sm75::turing());
+                      dit->fp16_2lvl() == (options.bf16_fast && !kernels::sm75::fp16_weights());
     if (same && arena->available() >= stack_need) return;
     const std::size_t persistent = moss_dit::MossDit::persistent_bytes(*src.index, residency);
     if (dit || arena->available() < persistent + stack_need) reset_arena(arena->capacity(), dit && !same);

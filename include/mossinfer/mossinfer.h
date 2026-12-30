@@ -256,14 +256,15 @@ typedef enum mi_block_path {
 
 /* Quality tier (MI_CAP_TIERS), the caller's choice. The weights fix the GEMM precision (an INT8 DiT runs INT8 GEMMs);
  * the tier decides the attention kernel. HIGH and TURBO default to Q8_FP8 where the GPU has FP8 (compute capability
- * 8.9+), else Q8_FP16; mi_engine_params.attention overrides it. A tier the loaded models cannot run fails
+ * 8.9+), Q8_FP16 on other Ampere or newer GPUs, and EXACT on older GPUs; mi_engine_params.attention overrides it.
+ * A tier the loaded models cannot run fails
  * mi_generate() with MI_ERR_INVALID_ARGUMENT, naming the reason. */
 typedef enum mi_tier {
   /* Reserved since 2.0: mi_engine_create() refuses it with MI_ERR_INVALID_ARGUMENT (choose one of the tiers below). */
   MI_TIER_AUTO = 0,
   MI_TIER_REFERENCE = 1, /* the DiT's bf16 GEMMs, exact attention; refused for quantized DiT or text encoder files */
-  MI_TIER_HIGH = 2,      /* the loaded DiT's GEMMs (INT8 or bf16) plus 8-bit attention; refused for a 4-bit DiT */
-  /* a 4-bit DiT (INT4 or NVFP4 file): its 4-bit GEMMs plus 8-bit attention; refused for any other DiT. NVFP4 runs on an
+  MI_TIER_HIGH = 2,      /* INT8 or bf16 DiT; all-bf16 weights need 8-bit attention or bf16_fast for HIGH */
+  /* a 4-bit DiT (INT4 or NVFP4 file): its 4-bit GEMMs, attention as for HIGH; refused for any other DiT. NVFP4 runs on an
    * RTX 50 (compute capability 12.0) only; elsewhere the file is refused with MI_ERR_MODEL. */
   MI_TIER_TURBO = 3,
   MI_TIER_MAX_ENUM = 0x7fffffff
@@ -277,6 +278,7 @@ typedef enum mi_attention {
   MI_ATTENTION_Q8_FP16_F32ACC = 3,
   MI_ATTENTION_Q8_FP8 = 4,
   MI_ATTENTION_Q8_FP8_F32ACC = 5,
+  MI_ATTENTION_Q8_DP4A = 6, /* Pascal sm_61/62 only: INT8 QK, FP32 softmax and P·V; opt in on HIGH or TURBO */
   MI_ATTENTION_MAX_ENUM = 0x7fffffff
 } mi_attention;
 
@@ -1095,10 +1097,9 @@ typedef struct mi_file_info {
   /* A loadable DiT: BF16, INT8, W4A4 or NVFP4, as mi_tier_info.dit_precision; a loadable text encoder: BF16, INT8 or W4A8;
    * else BF16. */
   mi_precision precision;
-  /* A loadable DiT: bit (1u << tier) for each mi_tier mi_generate() accepts for it, with the bundle's bf16 text encoder
-   * (a quantized one refuses MI_TIER_REFERENCE too) and no explicit attention: the same decision generate makes, on
-   * every GPU the engine supports (an NVFP4 DiT is judged for an RTX 50, the only GPU that loads it). Bit 0
-   * (MI_TIER_AUTO) is never set. 0 otherwise. */
+  /* A loadable DiT: bit (1u << tier) for each compatible mi_tier, assuming a bf16 text encoder and available 8-bit
+   * attention. GPU-independent: use mi_check() for a particular device and attention setting. An NVFP4 DiT is judged
+   * for an RTX 50. Bit 0 (MI_TIER_AUTO) is never set. 0 otherwise. */
   uint32_t tiers;
   int32_t lora_rank;            /* LoRA, control adapter: the largest rank of its low-rank adapters; 0 without */
   /* adapters on the DiT, as mi_lora_report.adapters (a fused qkv adapter counts as three) */
@@ -1141,10 +1142,9 @@ MOSSINFER_API const char* mi_file_report_text(const mi_file_report* report, mi_f
 /* A control adapter's kind `index` in [0, control_kind_count), in channel order: the strings mi_control_image.kind
  * (and MI_TEXT_CONTROL_KINDS) use. Owned by the report. NULL for a NULL report or an index out of range. */
 MOSSINFER_API const char* mi_file_report_control_kind(const mi_file_report* report, int32_t index);
-/* The engine's tier decision for a loadable DiT: what `tier` would run (e.g. "High tier: INT8 ConvRot GEMMs, 8-bit
- * attention (q8_fp8; q8_fp16 on GPUs without FP8)", with "(RTX 50 only)" for an NVFP4 file) when mi_file_info.tiers has
- * its bit, else why the engine refuses it (MI_TIER_AUTO: reserved); for other files, why there is no tier. Owned by the
- * report. NULL for a NULL report or an unknown tier. */
+/* The engine's tier decision for a loadable DiT: what `tier` would run (with "(RTX 50 only)" for an NVFP4 file) when
+ * mi_file_info.tiers has its bit, else why the engine refuses it (MI_TIER_AUTO: reserved); for other files, why there
+ * is no tier. Owned by the report. NULL for a NULL report or an unknown tier. */
 MOSSINFER_API const char* mi_file_report_tier_reason(const mi_file_report* report, mi_tier tier);
 /* NULL is a no-op. */
 MOSSINFER_API void mi_file_report_free(mi_file_report* report);

@@ -9,6 +9,7 @@
 
 #include "kernels/attention/flash_attention.h"
 #include "kernels/attention_q8/attention_q8.h"
+#include "kernels/sm60/sm60.h"
 #include "kernels/sm75/sm75.h"
 #include "kernels/basic/elementwise.h"
 #include "kernels/basic/norm.h"
@@ -43,6 +44,7 @@ attention_q8::Variant variant_of(AttentionMode m) {
     case AttentionMode::kQ8Fp16: return attention_q8::Variant::kInt8Fp16;
     case AttentionMode::kQ8Fp16F32Acc: return attention_q8::Variant::kInt8Fp16F32Acc;
     case AttentionMode::kQ8Fp8F32Acc: return attention_q8::Variant::kInt8Fp8F32Acc;
+    case AttentionMode::kQ8Dp4a: return attention_q8::Variant::kInt8Dp4a;
     default: return attention_q8::Variant::kInt8Fp8;
   }
 }
@@ -54,7 +56,7 @@ attention_q8::Options q8_options(AttentionMode m) {
 }
 
 constexpr AttentionMode kModes[] = {AttentionMode::kExact, AttentionMode::kQ8Fp16, AttentionMode::kQ8Fp16F32Acc,
-                                    AttentionMode::kQ8Fp8, AttentionMode::kQ8Fp8F32Acc};
+                                    AttentionMode::kQ8Fp8, AttentionMode::kQ8Fp8F32Acc, AttentionMode::kQ8Dp4a};
 
 Tensor rows_of(const Tensor& buf, std::int64_t offset, std::int64_t rows, std::int64_t cols, std::int64_t t0,
                std::int64_t t1) {
@@ -158,6 +160,17 @@ bool int4_mma_native() {
   return int4_mma_native(major, minor);
 }
 
+bool int4_packed_dp4a() {
+#if MOSSINFER_HAVE_SM60
+  int device = 0, minor = 0;
+  return kernels::sm60::pascal() && cudaGetDevice(&device) == cudaSuccess &&
+         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess &&
+         (minor == 1 || minor == 2);
+#else
+  return false;
+#endif
+}
+
 const char* attention_mode_name(AttentionMode m) {
   switch (m) {
     case AttentionMode::kExact: return "exact";
@@ -165,6 +178,7 @@ const char* attention_mode_name(AttentionMode m) {
     case AttentionMode::kQ8Fp16F32Acc: return "q8_fp16_f32acc";
     case AttentionMode::kQ8Fp8: return "q8_fp8";
     case AttentionMode::kQ8Fp8F32Acc: return "q8_fp8_f32acc";
+    case AttentionMode::kQ8Dp4a: return "q8_dp4a";
   }
   return "?";
 }
@@ -174,8 +188,8 @@ AttentionMode parse_attention_mode(std::string_view name) {
   for (const AttentionMode m : kModes) {
     if (name == attention_mode_name(m)) return m;
   }
-  throw std::invalid_argument("attention must be exact, q8 (= q8_fp8), q8_fp16, q8_fp16_f32acc, q8_fp8 or q8_fp8_f32acc, got \"" +
-                              std::string(name) + "\"");
+  throw std::invalid_argument("attention must be exact, q8 (= q8_fp8), q8_fp16, q8_fp16_f32acc, q8_fp8, "
+                              "q8_fp8_f32acc or q8_dp4a, got \"" + std::string(name) + "\"");
 }
 
 bool attention_supported(AttentionMode m) { return m == AttentionMode::kExact || attention_q8::supported(variant_of(m)); }
@@ -235,7 +249,7 @@ void run_block_quant(const BlockTensors& w, const QuantBlockBuffers& qa, const B
        qa.lora_t.dim(1) < qa.lora->max_rank() || qa.lora_workspace_bytes < lora::t_workspace_bytes(l, qa.lora->max_rank()))) {
     throw std::invalid_argument("mi::moss_dit::run_block_quant: LoRA buffers do not match the side branches");
   }
-  // INT4 sites that run the INT8 GEMMs on unpacked operands: every INT4 site on a GPU without INT4 MMA
+  // INT4 sites that run the INT8 GEMMs on unpacked operands: every INT4 site without a packed path
   // (qa.int4_via_int8), else those with a LoRA side branch.
   const bool via = qa.int4_via_int8;
   const bool u_qkv = via || s_qkv != nullptr, u_o = via || s_o != nullptr, u_up = via || s_up != nullptr,
@@ -474,10 +488,9 @@ void run_block_quant(const BlockTensors& w, const QuantBlockBuffers& qa, const B
   // cu_seqlens_q == cu_seqlens_k and nothing reads the normed k first: no reference slots (kv is then the slotted
   // region, with cu_seqlens_k) and no K/V tap (it copies the normed, roped k). Otherwise qk_norm_rope_moss runs before
   // the tap and attention_q8 gets no norm_rope.
-  // sm_75's 8-bit attention has no fused norm/rope pre-pass (its own pre-pass quantizes rows); the separate
-  // qk_norm_rope_moss below gives the same bits, so keep it there.
+  // The Pascal and Turing pre-passes only quantize rows; run QK norm and RoPE separately there.
   const bool fused_norm_rope = attention != AttentionMode::kExact && slots == 0 && run.kv_tap == nullptr &&
-                               m >= kFusedNormRopeMinTokens && !kernels::sm75::turing();
+                               m >= kFusedNormRopeMinTokens && !kernels::sm75::fp16_weights();
   if (!fused_norm_rope) kernels::fused::qk_norm_rope_moss(qkv, static_cast<int>(kH), w.q_norm, w.k_norm, rope, stream);
   if (run.kv_tap != nullptr) {
     tap_reference_kv(qkv, run.kv_tap, stream);

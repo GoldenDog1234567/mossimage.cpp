@@ -1230,6 +1230,10 @@ TEST(Planner, Int4DitStreamsLessAndCostsLeast) {
   EXPECT_GE(emulated.dit.compute_s, int8.dit.compute_s);
   EXPECT_LT(emulated.dit.compute_s, int8.dit.compute_s * 1.1);
   EXPECT_NE(emulated.explanation.find("on the INT8 GEMMs"), std::string::npos) << emulated.explanation;
+  in.caps.int4_packed_dp4a = true;
+  const ExecutionPlan packed = plan(in);
+  EXPECT_DOUBLE_EQ(packed.dit.compute_s, emulated.dit.compute_s);
+  EXPECT_NE(packed.explanation.find("packed DP4A"), std::string::npos) << packed.explanation;
 }
 
 TEST(Planner, TurboTier) {
@@ -1351,7 +1355,7 @@ TEST(Planner, Nvfp4DitCostsByFraction) {
 TEST(Planner, TierAndAttentionNames) {
   for (const Tier t : {Tier::kReference, Tier::kHigh, Tier::kTurbo}) EXPECT_EQ(parse_tier(tier_name(t)), t);
   for (const AttentionMode a : {AttentionMode::kExact, AttentionMode::kQ8Fp16, AttentionMode::kQ8Fp16F32Acc,
-                                AttentionMode::kQ8Fp8, AttentionMode::kQ8Fp8F32Acc}) {
+                                AttentionMode::kQ8Fp8, AttentionMode::kQ8Fp8F32Acc, AttentionMode::kQ8Dp4a}) {
     EXPECT_EQ(parse_attention(attention_name(a)), a);
   }
   EXPECT_EQ(parse_attention("q8"), AttentionMode::kQ8Fp8);
@@ -1372,6 +1376,13 @@ TEST(Planner, ResolveTier) {
   const auto no_fp8 = [](AttentionMode a) { return a == AttentionMode::kExact || a == AttentionMode::kQ8Fp16 ||
                                                    a == AttentionMode::kQ8Fp16F32Acc; };  // sm_80 / sm_86
   using O = std::optional<AttentionMode>;
+  const auto pascal = [](AttentionMode a) { return a == AttentionMode::kExact || a == AttentionMode::kQ8Dp4a; };
+  EXPECT_EQ(resolve_tier(Tier::kHigh, O{}, Precision::kInt8, pascal, false, false, true).attention, AttentionMode::kExact);
+  for (const auto& [tier, precision] : {std::pair{Tier::kHigh, Precision::kInt8}, std::pair{Tier::kTurbo, Precision::kInt4}}) {
+    EXPECT_EQ(resolve_tier(tier, AttentionMode::kQ8Dp4a, precision, pascal).attention, AttentionMode::kQ8Dp4a);
+    EXPECT_THROW(resolve_tier(tier, AttentionMode::kQ8Dp4a, precision, no_q8), std::invalid_argument);
+  }
+  EXPECT_THROW(resolve_tier(Tier::kReference, AttentionMode::kQ8Dp4a, Precision::kBf16, pascal), std::invalid_argument);
   // Reference: bf16 GEMMs, exact attention.
   TierDecision d = resolve_tier(Tier::kReference, O{}, Precision::kBf16, all);
   EXPECT_EQ(d.tier, Tier::kReference);

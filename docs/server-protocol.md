@@ -4,6 +4,7 @@
 - The launcher spawns it and talks **JSON lines over stdin/stdout**. There are no ports, no firewall prompts and no extra dependencies.
 - It is built only on the public C API (`docs/c-api.md`), linked against `libmossinfer` when the shared library is built.
 - Source: `tools/server/main.cpp`. Target: `moss-server` (full builds; `cmake/modules/server.cmake`). Tests: `tests/server/test_protocol.py`.
+- [MossInfer WebUI](../webui/README.md) uses this protocol from a separate Flask process.
 
 ```
 moss-server                     # speak the protocol on stdin/stdout
@@ -26,7 +27,7 @@ If `<pid>` is not running at startup, the server exits with status 1. A malforme
 
 The server trusts its launcher completely: whoever writes to its stdin has the server's file-system rights. The protocol is a local pipe between a launcher and the child it spawned, not an interface for untrusted input.
 - **No network surface.** The server opens no socket and listens on no port. Its only input is stdin.
-- **Paths are used as given.** `generate`'s `output` and `preview_output` are written wherever they point, and an existing file there is overwritten (atomically: a temporary file renamed over it). `load`'s `model`, `dit_file`, `text_encoder_file`, `vae_file`, `time_embedding_file`, `distill` and `cache_dir`, and `generate`'s `loras` paths, `dataspace`, `init_image`, `mask`, `distill`, `control` (the adapter and image paths) and `references` images, are read, and the cache directory is written to. `inspect` reads its `path` (only a regular file is opened; its header and small tensors, with the bounds of [c-api.md](c-api.md#file-inspection)). The server does not confine any path to a directory, resolve symlinks, or check ownership.
+- **Paths are used as given.** `generate`'s `output` and `preview_output` are written wherever they point, and an existing file there is overwritten (atomically: a temporary file renamed over it). `load`'s model and component paths, and `generate`'s LoRA paths, dataspace, image inputs, distill bundle, and Control adapters are read. The cache directory is written to. `inspect` reads its `path` (only a regular file is opened; its header and small tensors, with the bounds of [c-api.md](c-api.md#file-inspection)). The server does not confine paths to a directory, resolve symlinks, or check ownership.
 - **The launcher validates paths.** A launcher that takes any of these paths from a user, a web page, a workflow file or another program must check them first. For example, it can confine outputs to its own output directory, reject `..` components and symlinks it did not create, and refuse to overwrite files it does not own.
 - **Run it as the user.** Run the server with the launcher's own (unprivileged) rights, never elevated.
 - **Images are decoded in-process.** `generate`'s `init_image`, `mask`, `control` and `references` image paths are PNG / JPEG files that moss-server decodes itself, with the vendored stb_image decoder. That decoder is hardened (at most 64 MiB per file, at most 16384 pixels per side and 64,000,000 pixels in all, checked from the header before any pixel allocation; fuzzed), but it is not memory-safe: a crafted file can exploit it.
@@ -84,12 +85,13 @@ Params (all optional):
 
 ```
 >> {"id": 1, "method": "hello", "params": {"client": "launcher", "protocol_version": 2}}
-<< {"id": 1, "result": {"protocol_version": 2, "server": "moss-server", "version": "2.0.0", "abi_version": 1,
+<< {"id": 1, "result": {"protocol_version": 2, "server": "moss-server", "version": "2.4.0", "abi_version": 1,
     "capabilities": {"preview": true, "comfyui_models": false, "model_files": true, "lora": true, "tiers": true,
                      "samplers": true, "image_input": true, "hires": true, "distill": true, "system_cuda": true,
                      "control": true, "accel": true, "preload": true, "release": true, "certificate_dirs": false,
                      "te_host_pin": true, "progress_fraction": true, "inspect": true, "references": true,
-                     "check": true, "components": true},
+                     "check": true, "components": true, "vision_references": true, "vision_guidance": true,
+                     "bf16_fast": true},
     "values": {"mode": ["min_memory", "balanced", "max_speed"], "block_path": ["default", "op_by_op", "fused", "fused_graphs"],
                "tier": ["reference", "high", "turbo"], "attention": ["default", "exact", ...], ...,
                "sampler": ["euler", "ab2", ...], ..., "step_cache": ["off", "fbcache"]},
@@ -133,6 +135,7 @@ The server's environment steers the search: `MOSSINFER_CUDA_LIBS` (`auto`: the b
 | `references` | `MI_CAP_REFERENCE_IMAGES` | true | `generate`'s and `preload`'s `references` |
 | `vision_references` | `MI_CAP_VISION_REFERENCES` | true | `generate`'s, `preload`'s and `check`'s `vision_references` |
 | `vision_guidance` | `MI_CAP_VISION_GUIDANCE` | true | `vision_references`' `weight` guides the sampling, and its `start` / `stop` |
+| `bf16_fast` | `MI_CAP_BF16_FAST` | true | `load`'s `bf16_fast` (requires sm_80+ at run time) |
 | `accel` | `MI_CAP_ACCEL` | true | `generate`'s `cfg_truncation`, `step_cache`, `step_cache_threshold` |
 | `preload` | `MI_CAP_PRELOAD` | true | the `preload` method |
 | `release` | `MI_CAP_RELEASE` | true | the `release` method; the report's `dit_load` |
@@ -168,7 +171,8 @@ Creates the engine. A loaded engine is released first, because two engines would
 | `dit_file` | string | `""` (the bundle's `transformer/`) | single-file DiT: INT8 ConvRot, INT4 ConvRot (`turbo`), mixed INT8/bf16 or bf16, ComfyUI layout; or a GGUF DiT, converted once into INT8 ConvRot or bf16 under `cache_dir` ([GGUF DiT files](integration.md#gguf-dit-files)) |
 | `text_encoder_file` | string | `""` (the bundle's `text_encoder/`) | INT8 ConvRot or W4A8 text encoder |
 | `vae_file` | string | `""` (the bundle's `vae/`) | single FLUX.2 VAE file |
-| `attention` | string | `"default"` (the tier's default: `high` and `turbo` run `q8_fp8`, or `q8_fp16` on a GPU without FP8) | `"default"`, `"exact"`, `"q8_fp16"`, `"q8_fp16_f32acc"`, `"q8_fp8"`, `"q8_fp8_f32acc"` |
+| `bf16_fast` | bool | false | accelerate bf16 DiT block GEMMs with two-level FP16 (`high`, sm_80+); can change the image |
+| `attention` | string | `"default"` (pre-Ampere: `exact`; `high` and `turbo` on newer GPUs: `q8_fp8` or `q8_fp16`) | `"default"`, `"exact"`, `"q8_fp16"`, `"q8_fp16_f32acc"`, `"q8_fp8"`, `"q8_fp8_f32acc"`, `"q8_dp4a"` (lossy, Pascal sm_61/62 only, `high` or `turbo`) |
 | `lora_strict` | bool | false | unknown LoRA keys and lossy merges fail the generation (`model`) instead of being reported |
 | `time_embedding_file` | string | none | a step-embedder replacement (`time_embedding.safetensors`) applied to the loaded DiT |
 | `distill` | string | none | a distill bundle directory: the engine takes its time embedding. Send the same bundle as `generate`'s `distill` to use the rest. |
@@ -328,11 +332,11 @@ The server is idle again by the time `done` is written, so the next `generate` c
 
 ### `preload`
 
-Loads what the engine keeps resident for a request, without generating (`mi_engine_preload()`, [c-api.md](c-api.md#preload-and-soft-unload)): the DiT (unless the plan parks it for the text encoder; `preload_note` then says so), the VAE, the request's LoRAs and control adapter, and a host-resident text encoder's copy. A `generate` of a request like it then starts sampling without a `dit_load` wait, with the same image bits.
+Loads models for a request without generating (`mi_engine_preload()`, [c-api.md](c-api.md#preload-and-soft-unload)): the DiT (unless the plan parks it for the text encoder; `preload_note` then says so), the VAE, the request's LoRAs and control adapter, and a host-resident text encoder's copy. A VRAM-resident text encoder loads on the first `generate` that needs uncached embeddings. A matching request reuses the preloaded DiT while it stays resident, with the same image bits.
 
 The params are `generate`'s without `output`, `preview_output`, `preview_every`, `save_metadata` and `include_prompts` (those are rejected as unknown). `prompt` is optional: an absent or blank prompt plans for a short one, and a long prompt sizes the workspaces for its length. The other params drive the plan: size, steps, CFG, `loras`, `control`, `init_image`, `hires`, the accelerators. They are validated as for `generate`, before the server's state.
 
-Like `generate`, it answers at once with `{"accepted": true}`, then sends events with its `id`: one `plan` after planning and before any load, then a `progress` (`step` 0, `total_steps` 0) before each load step, also for a model already resident (`text_encoder` before a host-resident text encoder's copy, `decode` before the VAE encoder of a request that encodes an image (an `init_image` below strength 1 or with a `mask`, `control` images, or a `hires` fix), `dit_load` before the DiT, `decode` before the VAE decoder; never `denoise`), and `done`. Their `fraction` and `eta_seconds` cover the load steps. `busy` and `cancel` work as for `generate`; a cancel stops it between models and DiT weight groups, and the engine keeps what was loaded before it.
+Like `generate`, it answers at once with `{"accepted": true}`, then sends events with its `id`: one `plan` after planning and before any load, then a `progress` (`step` 0, `total_steps` 0) before each load step, also for a model already resident (`text_encoder` before a host-resident text encoder's copy, `decode` before the VAE encoder of a request that encodes an image (an `init_image` below strength 1 or with a `mask`, Control or reference images, or a `hires` fix), `dit_load` before the DiT, `decode` before the VAE decoder; never `denoise`), and `done`. Their `fraction` and `eta_seconds` cover the load steps. `busy` and `cancel` work as for `generate`; a cancel stops it between models and DiT weight groups, and the engine keeps what was loaded before it.
 
 ```
 >> {"id": "p1", "method": "preload", "params": {"width": 1024, "height": 1024, "steps": 30}}
@@ -409,7 +413,7 @@ Params: `path` (string, required): a file. Says what it is to the engine (`mi_in
     "file_bytes": 3000000000, "tensors": 700, "note": "", "precision": "w4a4", "quantization": "int4_convrot256",
     "tiers": ["turbo"], "tier_reasons": {"reference": "tier reference runs bf16 weights exactly, ...",
     "high": "the loaded DiT is INT4 ConvRot, which runs the Turbo tier; use tier turbo",
-    "turbo": "Turbo tier: INT4 ConvRot GEMMs, 8-bit attention (q8_fp8; q8_fp16 on GPUs without FP8)"}}}
+    "turbo": "Turbo tier: INT4 ConvRot GEMMs, attention defaults to exact before Ampere, q8_fp8 or q8_fp16 otherwise"}}}
 >> {"id": 6, "method": "inspect", "params": {"path": "/models/moss_image_color_depth_control.safetensors"}}
 << {"id": 6, "result": {"path": "...", "kind": "control_adapter", "loadable": true, "file_bytes": 300000000, "tensors": 500,
     "note": "", "control_kinds": ["color", "depth"], "base_model": "moss-base", "adapter_types": ["lora"], "lora_rank": 64,
@@ -417,7 +421,7 @@ Params: `path` (string, required): a file. Says what it is to the engine (`mi_in
 ```
 
 Every answer has `path`, `kind` (`"dit"`, `"text_encoder"`, `"vae"`, `"lora"`, `"control_adapter"` or `"unknown"`), `loadable` (the loader for that role accepts the file), `file_bytes`, `tensors` and `note` (why not loadable, or what an unknown file is instead, e.g. a GGUF file or a distill bundle file; `""` for none). By kind:
-- `dit`: `precision` (`"bf16"`, `"int8"`, `"w4a4"` or `"nvfp4"`; `null` when not loadable), `quantization` (its block linears as the engine runs them, e.g. `"int8_convrot256"`; `""` when not loadable), `tiers` (exactly the `load` `tier` values `generate` accepts for it with the bundle's text encoder and no explicit `attention`: the engine's own decision, the same on every GPU it supports; an NVFP4 DiT is judged for an RTX 50 with this build's kernels) and `tier_reasons` (for `reference`, `high` and `turbo`: what the tier runs, e.g. `"High tier: INT8 ConvRot GEMMs, 8-bit attention (q8_fp8; q8_fp16 on GPUs without FP8)"`, with `(RTX 50 only)` for an NVFP4 file, or why it is refused).
+- `dit`: `precision` (`"bf16"`, `"int8"`, `"w4a4"` or `"nvfp4"`; `null` when not loadable), `quantization` (its block linears as the engine runs them, e.g. `"int8_convrot256"`; `""` when not loadable), `tiers` (compatible tiers assuming a bf16 text encoder and available 8-bit attention; NVFP4 is judged for an RTX 50 with this build's kernels) and `tier_reasons` (what each tier runs or why it is refused). Use `check` to verify the selected GPU and attention mode. With all-bf16 weights on Pascal sm_61/62, choose `reference` for exact attention or explicitly request `high` with `q8_dp4a`.
 - `text_encoder`: `precision` (`"bf16"`, `"int8"` or `"w4a8"`) and `quantization`.
 - `lora`: `base_model` (the metadata, `""` when absent), `adapter_types` (`"lora"`, `"loha"`, `"lokr"`, `"full"`), `lora_rank` (the largest low-rank rank), `lora_adapters` (on the DiT) and `lora_unknown_keys`. A file in the LoRA naming conventions that the LoRA reader refuses (a LoRA for another model, a malformed one) is a `lora` with `loadable` false and the reader's message as `note`.
 - `control_adapter`: `control_kinds` (in channel order: exactly the strings `generate`'s `control.images[].kind` takes) and the `lora` fields of its LoRA part.

@@ -42,7 +42,8 @@ using q8::Variant;
 
 const fs::path kData = fs::path(MOSSINFER_SOURCE_DIR) / "tests/data/attention_q8";
 constexpr int kDim = 128;
-constexpr Variant kVariants[] = {Variant::kInt8Fp16, Variant::kInt8Fp16F32Acc, Variant::kInt8Fp8, Variant::kInt8Fp8F32Acc};
+constexpr Variant kVariants[] = {Variant::kInt8Fp16, Variant::kInt8Fp16F32Acc, Variant::kInt8Fp8,
+                                  Variant::kInt8Fp8F32Acc, Variant::kInt8Dp4a};
 
 bool is_fp8(Variant v) { return v == Variant::kInt8Fp8 || v == Variant::kInt8Fp8F32Acc; }
 
@@ -98,7 +99,7 @@ __global__ void fill_bf16(__nv_bfloat16* out, std::int64_t n, int head_elems, st
 // Exact-math reference (as tests/unit/test_attention.cu): one block per (query row, head), blockDim == 128. Scores,
 // softmax and P·V in fp32 (softmax sum in fp64). Contiguous [tokens, heads, 128], non-causal.
 __global__ void reference_attention(const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v, float* out,
-                                    const int* cu_seqlens, int batch, int heads, int kv_heads, float scale) {
+                                    const int* cu_seqlens, const int* cu_k, int batch, int heads, int kv_heads, float scale) {
   extern __shared__ float smem[];
   const int d = blockDim.x, t = threadIdx.x;
   const int row = blockIdx.x, h = blockIdx.y, kvh = h / (heads / kv_heads);
@@ -108,7 +109,7 @@ __global__ void reference_attention(const __nv_bfloat16* q, const __nv_bfloat16*
   __shared__ double red_d[32];
   int b = 0;
   while (b + 1 < batch && cu_seqlens[b + 1] <= row) ++b;
-  const int k0 = cu_seqlens[b], n = cu_seqlens[b + 1] - k0;
+  const int k0 = cu_k[b], n = cu_k[b + 1] - k0;
   sq[t] = __bfloat162float(q[(static_cast<std::int64_t>(row) * heads + h) * d + t]);
   __syncthreads();
   float local_max = -INFINITY;
@@ -151,8 +152,12 @@ void poison_shared_memory() {
   int device = 0, sms = 0, smem = 0;
   MI_CUDA_CHECK(cudaGetDevice(&device));
   MI_CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
-  MI_CUDA_CHECK(cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
-  MI_CUDA_CHECK(cudaFuncSetAttribute(poison_shared_memory_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+  if (device_cc() < 70) {
+    MI_CUDA_CHECK(cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlock, device));
+  } else {
+    MI_CUDA_CHECK(cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+    MI_CUDA_CHECK(cudaFuncSetAttribute(poison_shared_memory_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+  }
   poison_shared_memory_kernel<<<4 * sms, 1024, smem>>>(smem);
   MI_CUDA_CHECK_LAUNCH();
 }
@@ -233,14 +238,17 @@ struct Buffers {
 };
 
 // fp32 reference output of every row: [total, heads, 128].
-std::vector<float> reference(const Problem& p, const Buffers& buf) {
+std::vector<float> reference(const Problem& p, const Buffers& buf, const int* cu_k = nullptr, int max_k = 0) {
   mi::DeviceBuffer d_out(static_cast<std::size_t>(p.total() * p.heads * kDim) * sizeof(float));
-  const int smem = (kDim + p.max_seqlen()) * static_cast<int>(sizeof(float));
-  MI_CUDA_CHECK(cudaFuncSetAttribute(reference_attention, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+  const int smem = (kDim + std::max(p.max_seqlen(), max_k)) * static_cast<int>(sizeof(float));
+  if (smem > 48 * 1024) {
+    MI_CUDA_CHECK(cudaFuncSetAttribute(reference_attention, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+  }
+  const auto* cu_q = static_cast<const int*>(buf.cu.get());
   reference_attention<<<dim3(static_cast<unsigned>(p.total()), static_cast<unsigned>(p.heads)), kDim, smem>>>(
       static_cast<const __nv_bfloat16*>(buf.q.get()), static_cast<const __nv_bfloat16*>(buf.k.get()),
       static_cast<const __nv_bfloat16*>(buf.v.get()), static_cast<float*>(d_out.get()),
-      static_cast<const int*>(buf.cu.get()), p.batch(), p.heads, p.kv_heads, p.scale());
+      cu_q, cu_k != nullptr ? cu_k : cu_q, p.batch(), p.heads, p.kv_heads, p.scale());
   MI_CUDA_CHECK_LAUNCH();
   std::vector<float> h(static_cast<std::size_t>(p.total() * p.heads * kDim));
   d_out.download(h.data(), h.size() * sizeof(float));
@@ -280,6 +288,7 @@ struct Tol {
 };
 Tol tolerance(Variant v) {
   switch (v) {
+    case Variant::kInt8Dp4a:
     case Variant::kInt8Fp16:
     case Variant::kInt8Fp16F32Acc: return {0.9995, 0.035, 0.15};
     case Variant::kInt8Fp8:
@@ -365,6 +374,7 @@ TEST(GpuAttentionQ8, MatchesExactAttentionOracle) {
 // summation order (torch's reduction vs the port's chunked one) and upstream's --use_fast_math division, which can
 // move single INT8/e4m3 values by one step.
 TEST(GpuAttentionQ8, MatchesUpstreamSageAttention) {
+  if (device_cc() < 80) GTEST_SKIP() << "the upstream kernels require sm_80 or newer";
   const Problem p = make_problem(2, 2, {160, 160});
   Buffers buf(p);
   buf.upload(load_u16("upstream_q"), load_u16("upstream_k"), load_u16("upstream_v"));
@@ -474,6 +484,56 @@ TEST(GpuAttentionQ8, EmptySequencesAndOversizedMaxSeqlen) {
 // GQA: query head h reads KV head h / (heads / kv_heads), as flash_fwd.
 TEST(GpuAttentionQ8, GqaMatchesFp32Reference) { check_against_reference(make_problem(8, 2, {100, 300}), 19); }
 
+// Different Q and K lengths (including a query with no keys), GQA and incomplete 128x32 tiles. Use exactly the
+// reported workspace, not the maximum over all variants. A second graph replay must see the new V values.
+TEST(GpuAttentionQ8, Dp4aCrossAttentionGraph) {
+  constexpr q8::Options o{Variant::kInt8Dp4a};
+  if (!runnable(o.variant)) GTEST_SKIP() << "Pascal sm_61/62 only";
+  const Problem q = make_problem(4, 2, {129, 0, 5, 63, 17});
+  const Problem k = make_problem(4, 2, {33, 3, 0, 11, 161});
+  ASSERT_LT(k.total(), q.total());  // K/V views are shorter than buf's full capacity.
+  Buffers buf(q);
+  buf.fill_random(q, 71);
+  // Constant keys become exactly zero after smoothing. The first sequence should return its mean V.
+  MI_CUDA_CHECK(cudaMemset(buf.k.get(), 0, 33 * k.kv_heads * kDim * sizeof(std::uint16_t)));
+  mi::DeviceBuffer offsets(k.cu.size() * sizeof(int));
+  offsets.upload(k.cu.data(), offsets.size());
+  const Tensor cu_k = Tensor::view(offsets.get(), DType::kI32, Device::kCUDA, {k.batch() + 1});
+  const int len = std::max(q.max_seqlen(), k.max_seqlen());
+  const auto want = reference(q, buf, cu_k.ptr<int>(), len);
+  mi::DeviceBuffer ws(q8::attention_q8_workspace_bytes(o, q.total(), k.total(), q.batch(), len, q.heads, k.kv_heads));
+  const auto run = [&](cudaStream_t stream, std::size_t bytes) {
+    q8::attention_q8(o, buf.tq(q), buf.tk(k), buf.tv(k), buf.tout(q), buf.tcu(q), cu_k, len, q.scale(), ws.get(), bytes, stream);
+  };
+  EXPECT_THROW(run(nullptr, ws.size() - 1), std::invalid_argument);
+  const q8::QkNormRope norm_rope{};
+  expect_invalid([&] {
+    q8::attention_q8(o, buf.tq(q), buf.tk(k), buf.tv(k), buf.tout(q), buf.tcu(q), cu_k, len, q.scale(), ws.get(),
+                     ws.size(), nullptr, &norm_rope);
+  }, "separate QK norm and RoPE");
+  MI_CUDA_CHECK(cudaDeviceSynchronize());
+  cudaStream_t stream = nullptr;
+  cudaGraph_t graph = nullptr;
+  cudaGraphExec_t exec = nullptr;
+  MI_CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+  MI_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+  run(stream, ws.size());
+  MI_CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+  MI_CUDA_CHECK(cudaGraphInstantiate(&exec, graph, 0));
+  MI_CUDA_CHECK(cudaGraphLaunch(exec, stream));
+  const auto got = buf.download_out(q);
+  expect_within(measure(got, want, 0, got.size()), o.variant, "varlen cross-attention");
+  const auto first = got.begin() + q.cu[2] * q.heads * kDim;
+  EXPECT_TRUE(std::all_of(first, first + 5 * q.heads * kDim, [](auto x) { return x == 0; }));
+  MI_CUDA_CHECK(cudaMemsetAsync(buf.v.get(), 0, buf.v.size(), stream));
+  MI_CUDA_CHECK(cudaGraphLaunch(exec, stream));
+  const auto zero = buf.download_out(q);
+  EXPECT_TRUE(std::all_of(zero.begin(), zero.end(), [](auto x) { return x == 0; }));
+  MI_CUDA_CHECK(cudaGraphExecDestroy(exec));
+  MI_CUDA_CHECK(cudaGraphDestroy(graph));
+  MI_CUDA_CHECK(cudaStreamDestroy(stream));
+}
+
 // q/k/v as strided views into a fused [tokens, 3, heads, 128] projection output (the DiT's QKV buffer) and an output
 // with a padded row stride give the same bits as contiguous tensors.
 TEST(GpuAttentionQ8, StridedQkvViewsMatchContiguous) {
@@ -575,6 +635,7 @@ void check_norm_rope_prologue(const std::vector<int>& seqlens, std::int64_t skip
 }
 
 TEST(GpuAttentionQ8, NormRopePrologueEqualsSeparateKernels) {
+  if (device_cc() < 80) GTEST_SKIP() << "pre-Ampere uses the separate QK norm and RoPE kernel";
   check_norm_rope_prologue({1300, 515, 33}, 0, kDim, false, "three rows");
   check_norm_rope_prologue({256}, 0, kDim, false, "256-token crop");
   check_norm_rope_prologue({1039}, 211, 136, false, "one row, offset, table row 136");
@@ -672,7 +733,8 @@ TEST(GpuAttentionQ8, Fp8RangesAndDefaults) {
 TEST(GpuAttentionQ8, RejectsUnsupportedArguments) {
   const Problem p = make_problem(2, 2, {64, 30});
   Buffers buf(p);
-  const q8::Options o{runnable(Variant::kInt8Fp8) ? Variant::kInt8Fp8 : Variant::kInt8Fp16};
+  const q8::Options o{device_cc() < 70 ? Variant::kInt8Dp4a
+                      : runnable(Variant::kInt8Fp8) ? Variant::kInt8Fp8 : Variant::kInt8Fp16};
   const auto run = [&](const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& out, int max_seqlen, void* ws,
                        std::size_t ws_bytes) {
     q8::attention_q8(o, q, k, v, out, buf.tcu(p), buf.tcu(p), max_seqlen, p.scale(), ws, ws_bytes, nullptr);
@@ -723,7 +785,11 @@ TEST(GpuAttentionQ8, RejectsUnsupportedArguments) {
   mi::set_varlen_debug_checks(true);
   EXPECT_THROW(run(q, k, v, out, 32, buf.ws.get(), buf.ws.size()), std::invalid_argument);
   mi::set_varlen_debug_checks(debug_checks);
-  EXPECT_NO_THROW(run(q, k, v, out, 64, buf.ws.get(), buf.ws.size()));
+  if (runnable(o.variant)) {
+    EXPECT_NO_THROW(run(q, k, v, out, 64, buf.ws.get(), buf.ws.size()));
+  } else {  // GP100 has no DP4A. Even well-formed requests must be refused.
+    EXPECT_THROW(run(q, k, v, out, 64, buf.ws.get(), buf.ws.size()), std::runtime_error);
+  }
   MI_CUDA_CHECK(cudaDeviceSynchronize());
 }
 
@@ -785,7 +851,7 @@ TEST(GpuAttentionQ8, NoQueryRowsAcceptsNullWorkspace) {
 }
 
 // supported() follows the documented requirements, and a variant this device or build cannot run throws
-// std::runtime_error instead of launching (skipped where every variant runs, e.g. sm_89 with nvcc >= 12.8).
+// std::runtime_error instead of launching. DP4A and the tensor-core variants are mutually exclusive.
 __global__ void arch_probe_kernel() {}
 
 TEST(GpuAttentionQ8, UnsupportedVariantsThrow) {
@@ -799,18 +865,22 @@ TEST(GpuAttentionQ8, UnsupportedVariantsThrow) {
   const Problem p = make_problem(2, 2, {64});
   Buffers buf(p);
   buf.fill_random(p, 37);
-  bool all = true;
   for (Variant v : kVariants) {
     const int need = is_fp8(v) ? 89 : 80;
-    const bool expect = cc >= need && image >= need && (v != Variant::kInt8Fp8 || kNvcc128);
+    bool expect = cc >= need && image >= need && (v != Variant::kInt8Fp8 || kNvcc128);
+    if (v == Variant::kInt8Dp4a) {
+#if MOSSINFER_HAVE_SM60
+      expect = cc == 61 || cc == 62;
+#else
+      expect = false;
+#endif
+    }
     EXPECT_EQ(q8::supported(v), expect) << q8::variant_name(v);
     if (!expect) {
-      all = false;
       EXPECT_THROW(buf.run(p, {v}), std::runtime_error) << q8::variant_name(v);
     }
   }
   MI_CUDA_CHECK(cudaDeviceSynchronize());
-  if (all) GTEST_SKIP() << "every variant runs on this device (sm_" << cc << ", image sm_" << image << ") and build";
 }
 
 }  // namespace

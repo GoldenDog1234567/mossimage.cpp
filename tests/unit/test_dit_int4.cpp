@@ -910,7 +910,7 @@ TEST_F(DitInt4Model, Int4RouteViaInt8EqualsNative) {
     }
   }
   model_->set_int4_route(md::Int4Route::kAuto);
-  EXPECT_EQ(model_->compute_config().int4_via_int8, !md::int4_mma_native());
+  EXPECT_EQ(model_->compute_config().int4_via_int8, !md::int4_mma_native() && !md::int4_packed_dp4a());
 }
 
 TEST_F(DitInt4Model, VarlenBatchBitExactPerRow) {

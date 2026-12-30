@@ -14,6 +14,7 @@
 #include "kernels/attention/flash_attention.h"
 #include "kernels/basic/elementwise.h"
 #include "kernels/basic/gemm.h"
+#include "kernels/sm75/sm75.h"
 #include "kernels/vision/vision.h"
 #include "util/xxh64.h"
 #include "weights/safetensors.h"
@@ -469,6 +470,8 @@ Tensor VisionEncoder::encode(const std::vector<Prepared>& images, runtime::Devic
       } else {
         w = view(l.w);
       }
+      // Each linear consumes its slice once per upload; only GEMM weights need fp16 on pre-Ampere GPUs.
+      kernels::sm75::convert_weight_inplace(w, stream);
       const Tensor bias = view(l.bias);
       m.gemm->linear(y, x, w, &bias, gemm_ws, kernels::Gemm::kWorkspaceBytes, stream);
     };
@@ -495,7 +498,8 @@ Tensor VisionEncoder::encode(const std::vector<Prepared>& images, runtime::Devic
     void* fa_ws = arena.alloc_stack(fa_bytes);
 
     // Patch embedding: Conv3d with stride == kernel is a linear over the flattened (C, T, P, P) patch, plus GPU pos_embed.
-    const Tensor patch_w = view(m.patch_w);
+    Tensor patch_w = view(m.patch_w);
+    kernels::sm75::convert_weight_inplace(patch_w, stream);
     const Tensor patch_b = view(m.patch_b);
     m.gemm->linear(x, px, patch_w, &patch_b, gemm_ws, kernels::Gemm::kWorkspaceBytes, stream);
     kernels::vision::add_pos_embed(x, view(m.pos_table), pos_samples_dev, stream);

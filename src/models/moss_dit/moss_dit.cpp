@@ -361,11 +361,12 @@ ComputeConfig MossDit::compute_config(const quant::QuantIndex* quant, AttentionM
                                       const lora::SideBranches* lora, bool fp16_2lvl) {
   ComputeConfig c;
   c.attention = attention;
-  const bool f16 = fp16_2lvl && !kernels::sm75::turing();
+  const bool f16 = fp16_2lvl && !kernels::sm75::fp16_weights();
   c.fp16_2lvl = f16;
   c.quantized = has_quantized_linears(quant) || attention != AttentionMode::kExact || f16;
   c.int4 = has_int4_linears(quant);
-  c.int4_via_int8 = c.int4 && (int4_route == Int4Route::kViaInt8 || (int4_route == Int4Route::kAuto && !int4_mma_native()));
+  c.int4_via_int8 = c.int4 && (int4_route == Int4Route::kViaInt8 ||
+                              (int4_route == Int4Route::kAuto && !int4_mma_native() && !int4_packed_dp4a()));
   c.bf16_up_gate = quant == nullptr && !f16;
   c.nvfp4 = has_nvfp4_linears(quant);
   const auto is_bf16_linear = [&](const std::string& mod) {
@@ -764,7 +765,7 @@ MossDit::MossDit(const weights::ModelIndex& index, const quant::QuantIndex* quan
                  const lora::LoraStack* merges, const weights::HostFiles* host_files, bool fp16_2lvl)
     : arena_(arena),
       quant_(quant),
-      fp16_2lvl_(fp16_2lvl && !kernels::sm75::turing()),
+      fp16_2lvl_(fp16_2lvl && !kernels::sm75::fp16_weights()),
       config_(compute_config(quant, AttentionMode::kExact, Int4Route::kAuto, nullptr, fp16_2lvl_)),
       cancel_(cancel) {
   if (config_.nvfp4) {

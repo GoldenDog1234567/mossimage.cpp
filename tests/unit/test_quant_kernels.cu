@@ -30,6 +30,7 @@
 #include "kernels/basic/norm.h"
 #include "kernels/fused/fused_gemm.h"
 #include "kernels/quant/quant.h"
+#include "kernels/sm75/sm75.h"
 #include "util/npy.h"
 #include "weights/quant/quant_codec.h"
 
@@ -326,7 +327,9 @@ void check_gemm_against_oracle(const GemmData& d, const std::vector<int>& rows, 
   const auto ref_plain = oracle(d, rows, 0, bias, nullptr);
   const auto ref_res = oracle(d, rows, 1, bias, as_bf16(res0));
   const auto ref_situ = oracle_situ(d, rows);
+  const bool auto_only = mi::kernels::sm75::fp16_weights();
   for (Int8Tile tile : tiles) {
+    if (auto_only && tile != Int8Tile::kAuto) continue;
     const std::string tag = label + " tile " + quant::int8_tile_name(tile);
     quant::int8_gemm(d.ops(), bias, as_bf16(out), d.n, nullptr, tile);
     EXPECT_EQ(count_diff(download_rows(out.get(), d.n, d.n, rows), ref_plain), 0u) << tag << " int8_gemm";
@@ -684,16 +687,17 @@ TEST(GpuQuantKernels, GraphCaptureOnStream) {
   MI_CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
   cudaGraph_t graph = nullptr;
   cudaGraphExec_t exec = nullptr;
+  const auto tile = [](Int8Tile modern) { return mi::kernels::sm75::fp16_weights() ? Int8Tile::kAuto : modern; };
   MI_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
   quant::rotate_quantize(as_bf16(xd), 768, q.get(), 768, s.get(), 64, 768, stream);
-  quant::int8_gemm(d.ops(), as_bf16(d.bias), as_bf16(out), d.n, stream, Int8Tile::k64x128x64);
-  quant::int8_gemm_situ_glu(d.ops(), as_bf16(situ), d.n / 2, stream, Int8Tile::k128x128x128);
+  quant::int8_gemm(d.ops(), as_bf16(d.bias), as_bf16(out), d.n, stream, tile(Int8Tile::k64x128x64));
+  quant::int8_gemm_situ_glu(d.ops(), as_bf16(situ), d.n / 2, stream, tile(Int8Tile::k128x128x128));
   MI_CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
   // The gated residual updates in place: capture it alone and replay once (two replays would add twice).
   cudaGraph_t graph_res = nullptr;
   cudaGraphExec_t exec_res = nullptr;
   MI_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-  quant::int8_gemm_gated_residual(d.ops(), nullptr, as_bf16(d.gate), as_bf16(res), d.n, stream, Int8Tile::k256x128x64);
+  quant::int8_gemm_gated_residual(d.ops(), nullptr, as_bf16(d.gate), as_bf16(res), d.n, stream, tile(Int8Tile::k256x128x64));
   MI_CUDA_CHECK(cudaStreamEndCapture(stream, &graph_res));
   MI_CUDA_CHECK(cudaGraphInstantiate(&exec, graph, 0));
   MI_CUDA_CHECK(cudaGraphInstantiate(&exec_res, graph_res, 0));
@@ -740,7 +744,9 @@ TEST(GpuQuantKernels, Int8GemmMatchesReference) {
   EXPECT_EQ(count_diff(acc, load("gemm_acc").to_vector<std::int32_t>()), 0u) << "oracle int32 vs torch._int_mm";
 
   Buf<std::uint16_t> out(static_cast<std::size_t>(m * n)), up(static_cast<std::size_t>(m * n));
+  const bool auto_only = mi::kernels::sm75::fp16_weights();
   for (Int8Tile tile : kTiles) {
+    if (auto_only && tile != Int8Tile::kAuto) continue;
     const std::string tag = quant::int8_tile_name(tile);
     quant::int8_gemm(d.ops(), nullptr, as_bf16(out), n, nullptr, tile);
     EXPECT_EQ(count_diff(out.download(), y_ref), 0u) << tag << " int8_gemm";
@@ -835,6 +841,15 @@ TEST(GpuQuantKernels, Int8GemmEdgeShapes) {
   }
   GemmData one_group(37, 8, 256, 99);  // K = one rotation group, N = one epilogue access
   check_gemm_against_oracle(one_group, all_rows(37), kTiles, true, "k256 n8");
+  // Exercise both large Pascal tiles with a partial final column band. Compare a
+  // complete K tile with a final 16-byte K pack; the row stride is padded in both.
+  for (const int m : {129, 255}) {
+    for (const int k : {256, 272}) {
+      GemmData tails(m, 1032, k, 100, 320);
+      check_gemm_against_oracle(tails, all_rows(m), {Int8Tile::kAuto}, true,
+                                "n1032 k" + std::to_string(k) + " m " + std::to_string(m));
+    }
+  }
   Buf<std::uint16_t> out(8);
   quant::Int8Operands empty = one_group.ops();
   empty.m = 0;
@@ -913,6 +928,7 @@ TEST(GpuQuantKernels, Int8GemmPaddedStridesAndKResidue) {
   const auto sentinel = [&](std::int64_t, std::int64_t) { return kSentinel; };
   const auto residual_pad = [&](std::int64_t r, std::int64_t j) { return res0_h[static_cast<std::size_t>(r * ldr + j)]; };
   for (Int8Tile tile : kTiles) {
+    if (tile != Int8Tile::kAuto && mi::kernels::sm75::fp16_weights()) continue;
     const std::string tag = std::string("tile ") + quant::int8_tile_name(tile);
     Buf<std::uint16_t> out(std::vector<std::uint16_t>(static_cast<std::size_t>(m * ldo), kSentinel));
     quant::int8_gemm(d.ops(), as_bf16(d.bias), as_bf16(out), ldo, nullptr, tile);
