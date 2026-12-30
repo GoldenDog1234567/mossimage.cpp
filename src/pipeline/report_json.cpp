@@ -194,6 +194,7 @@ ReportParts report_parts(const Request& q, const Result& r, std::string_view lat
     << (r.time_embedding.empty() ? std::string("null") : json_escape(r.time_embedding))
     << "}, \"text_encoder\": {\"source\": " << json_escape(r.te_source) << ", \"precision\": "
     << json_escape(r.te_precision.empty() ? "bf16" : r.te_precision) << ", \"note\": " << json_escape(r.te_note)
+    << (r.te_projection.empty() ? std::string() : ", \"projection\": " + json_escape(r.te_projection))
     << "}, \"vae\": {\"source\": " << json_escape(r.vae_source)
     << "}},\n";
   // Runtime LoRAs: how each file was read and applied, and the lossy merges.

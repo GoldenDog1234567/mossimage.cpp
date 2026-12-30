@@ -11,7 +11,7 @@ Version 2.4.0. The primary target is the official MOSS-Image Base and SFT models
 - **Adapters and accelerators:** runtime LoRAs (PEFT, kohya, LyCORIS LoHa/LoKr, full deltas), few-step distill bundles, and opt-in lossy accelerators (`fbcache` step cache, CFG truncation; [docs/accelerators.md](docs/accelerators.md)).
 - **Integration surfaces:** `moss-infer` CLI, `libmossinfer` C library ([docs/c-api.md](docs/c-api.md)) and `moss-server` JSON-lines sidecar ([docs/server-protocol.md](docs/server-protocol.md)). Upgrading from 1.x: [migration](docs/integration.md#migrating-from-1x).
 
-This branch adds [Pascal CUDA kernels](docs/sm60.md).
+This branch adds [Pascal CUDA kernels](docs/sm60.md), [Mini Encoder](docs/integration.md#mini-encoder). C clients built against the earlier branch header should [rebuild for the upstream 2.4 layout](docs/c-api.md#struct-sizes).
 
 ```sh
 moss-infer generate --model MOSS-Image/sft --dit moss_image_sft_int8_convrot.safetensors --tier high \
@@ -83,11 +83,11 @@ The engine runs one architecture, MOSS-Image: the 5B DiT, the Qwen3.5-9B text en
 | Component | What loads |
 |---|---|
 | DiT file | INT8 ConvRot (including files with extra non-block INT8 linears, dequantized at load), INT4 ConvRot (tier `turbo`), NVFP4 (tier `turbo`, RTX 50 only); W4A8 GPTQ (converted via `moss-infer quantize`); GGUF Q8_0, Q6_K, Q5_K, Q4_K, Q4_0, BF16 and F16 (converted once on first load) |
-| Text encoder file | INT8 ConvRot, W4A8 GPTQ |
+| Text encoder file | INT8 ConvRot, W4A8 GPTQ; [MOSS Image Mini Encoder](docs/integration.md#mini-encoder) student with its matching projection |
 | VAE file | FLUX.2 VAE, full or small |
 | LoRAs and adapters | PEFT, kohya, LyCORIS LoHa / LoKr and full-delta LoRAs; edit adapters (`moss-edit-lora`, also bakeable into INT8 DiTs); distill LoRAs and bundles; colour and depth control adapters (Ampere or newer) |
 
-Not supported: other OpenMOSS models (MOSS-VL, MOVA, MOSS-TTS and others), text encoders of other sizes, torchao and FP8 weights, and MLX, SDNQ, DFloat11 and PyTorch `.bin` / `.pt` files. [docs/integration.md](docs/integration.md#supported-models) lists the files and revisions, how each one loads, and what the engine says when it refuses one.
+Not supported: other OpenMOSS models (MOSS-VL, MOVA, MOSS-TTS and others), generic replacement text encoders, torchao and FP8 weights, and MLX, SDNQ, DFloat11 and PyTorch `.bin` / `.pt` files. [docs/integration.md](docs/integration.md#supported-models) lists the files and revisions, how each one loads, and what the engine says when it refuses one.
 
 ## Community and contributors
 

@@ -258,14 +258,21 @@ const DitLinear* find_moss_dit_linear(std::string_view module) {
   return it != t.end() && it->name == module ? &*it : nullptr;
 }
 
-const std::vector<TeTensor>& qwen35_text_tensors() {
-  static const std::vector<TeTensor> table = [] {
-    constexpr std::int64_t kVocab = 248320, kHidden = 4096, kInter = 12288;
-    constexpr std::int64_t kHeads = 16, kKvHeads = 4, kHeadDim = 256;                // full attention
-    constexpr std::int64_t kKHeads = 16, kVHeads = 32, kLinHeadDim = 128, kConv = 4;  // GatedDeltaNet
-    constexpr std::int64_t kKeyDim = kKHeads * kLinHeadDim, kValueDim = kVHeads * kLinHeadDim;
-    constexpr std::int64_t kConvDim = 2 * kKeyDim + kValueDim;
-    constexpr int kLayers = 32;
+const QwenTextShape& qwen35_text_shape(int hidden) {
+  static constexpr QwenTextShape shapes[] = {
+      {1024, 3584, 24, 8, 2, 16}, {2048, 6144, 24, 8, 2, 16},
+      {2560, 9216, 32, 16, 4, 32}, {4096, 12288, 32, 16, 4, 32}};
+  for (const auto& shape : shapes) if (shape.hidden == hidden) return shape;
+  throw IndexError("unsupported Qwen3.5 text width " + std::to_string(hidden));
+}
+
+const std::vector<TeTensor>& qwen35_text_tensors(int hidden) {
+  const auto build = [](const QwenTextShape& shape) {
+    constexpr std::int64_t kVocab = 248320, kHeadDim = 256;
+    constexpr std::int64_t kKeyDim = 16 * 128, kLinHeadDim = 128, kConv = 4;
+    const auto [kHidden, kInter, kLayers, kHeads, kKvHeads, kVHeads] = shape;
+    const auto kValueDim = kVHeads * kLinHeadDim;
+    const auto kConvDim = 2 * kKeyDim + kValueDim;
     std::vector<TeTensor> t;
     t.push_back({"language_model.embed_tokens.weight", {kVocab, kHidden}, true});
     t.push_back({"language_model.norm.weight", {kHidden}, false});
@@ -300,12 +307,26 @@ const std::vector<TeTensor>& qwen35_text_tensors() {
     }
     std::sort(t.begin(), t.end(), [](const TeTensor& a, const TeTensor& b) { return a.name < b.name; });
     return t;
-  }();
-  return table;
+  };
+  static const auto tiny = build(qwen35_text_shape(1024));
+  static const auto small = build(qwen35_text_shape(2048));
+  static const auto medium = build(qwen35_text_shape(2560));
+  static const auto teacher = build(qwen35_text_shape());
+  switch (hidden) {
+    case 1024: return tiny;
+    case 2048: return small;
+    case 2560: return medium;
+    case 4096: return teacher;
+    default: throw IndexError("unsupported Qwen3.5 text width " + std::to_string(hidden));
+  }
 }
 
-const TeTensor* find_qwen35_text_tensor(std::string_view name) {
-  const std::vector<TeTensor>& t = qwen35_text_tensors();
+const std::vector<TeTensor>& qwen35_text_tensors() { return qwen35_text_tensors(4096); }
+
+const TeTensor* find_qwen35_text_tensor(std::string_view name) { return find_qwen35_text_tensor(name, 4096); }
+
+const TeTensor* find_qwen35_text_tensor(std::string_view name, int hidden) {
+  const std::vector<TeTensor>& t = qwen35_text_tensors(hidden);
   const auto it =
       std::lower_bound(t.begin(), t.end(), name, [](const TeTensor& e, std::string_view n) { return e.name < n; });
   return it != t.end() && it->name == name ? &*it : nullptr;

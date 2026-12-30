@@ -649,6 +649,7 @@ GenerationMetadata generation_metadata(const Request& q, const Result& r) {
   m.models.push_back({"bundle", util::path_utf8(util::path_key(q.model).filename()), ""});
   if (!r.dit_source.empty()) m.models.push_back({"dit", name(r.dit_source), ""});
   if (!r.te_source.empty()) m.models.push_back({"text_encoder", name(r.te_source), ""});
+  if (!r.te_projection.empty()) m.models.push_back({"mini_encoder_projection", name(r.te_projection), ""});
   if (!r.vae_source.empty()) m.models.push_back({"vae", name(r.vae_source), ""});
   m.prompt = q.prompt;
   m.negative_prompt = q.negative_prompt;
@@ -881,6 +882,7 @@ Pipeline::Impl::CallModels Pipeline::Impl::setup_models(const Request& req, Resu
   const VaeSource& vs = m.vae_source(b, tm.index_load_s);
   r.te_source = util::path_utf8(tes.path);
   r.te_precision = qwen35_text::precision_name(tes.precision);
+  if (tes.model && tes.model->projection()) r.te_projection = util::path_utf8(m.options.mini_encoder_projection);
   r.vae_source = util::path_utf8(vs.path);
   r.dit_source = util::path_utf8(src.path);
   r.dit_linears = src.linears;
@@ -1742,6 +1744,7 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
   std::int64_t vision_patches = 0;
   if (req.vision.enabled()) {
     // Checked before anything is planned or loaded, so check() and preload() refuse it as generate() would.
+    if (tes.model && tes.model->projection()) throw std::invalid_argument("Mini Encoder does not support vision tokens");
     if (!tes.model || !m.vision_available(tes.path)) {
       throw std::invalid_argument("Vision references need a text encoder file that carries the vision tower (Comfy-Org's "
                                   "qwen3.5_9b_*.safetensors as text_encoder_file).");
@@ -1903,10 +1906,16 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
   }
   // Reference images: each sized RGB copy and its latent.
   for (const ReferenceSize& s : ref_sizes) pc.host_buffers += latent_bytes_of(s.height, s.width) + image_bytes_of(s.height, s.width);
+  if (tes.model && tes.model->projection()) pc.host_buffers += tes.model->projection()->host_bytes();
   // Throws planner::BudgetError before any heavy work.
   const Impl::Planned planned = m.plan_call(models, pc, block_path, r);
   const bool kept = planned.kept, drop_resident = planned.drop_resident;
   m.explain_models(src, r);
+  if (tes.model && tes.model->projection()) {
+    r.plan.explanation += "\nMini Encoder: " + std::to_string(tes.model->shape().layers) + " decoder layers, width " +
+                          std::to_string(tes.model->shape().hidden) + "; projection " +
+                          util::path_utf8(m.options.mini_encoder_projection.filename()) + ".";
+  }
   if (!need_dit) r.plan.explanation += "\nNo sampling step (denoise strength 0): the DiT is neither planned nor loaded.";
   if (req.init_image != nullptr || hires) {
     std::string what = r.image_mode;

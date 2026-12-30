@@ -18,9 +18,11 @@
 //   RAM-resident. MOSSINFER_TE_COLD=1 adds cold page-cache (embedding-cache miss from disk) rows.
 //
 // Files: MOSS_TE_INT8 / MOSS_TE_W4A8 override the default paths; each test skips when its file is absent.
+// GpuMiniEncoder needs a matching MOSS_TE_MINI student and MOSS_TE_MINI_PROJECTION adapter.
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -375,6 +377,59 @@ TEST(Qwen35TextQuantModel, RejectsDitFile) {
   const fs::path dit = "/workspace/Models/community/comfy-org/moss_image_sft_int8_convrot.safetensors";
   if (!fs::is_regular_file(dit)) GTEST_SKIP() << "absent: " << dit;
   EXPECT_ANY_THROW(QuantTextModel m(dit));
+}
+
+// A student can have fewer than 32 layers. Exercise its declared taps, not just the final decoder state.
+TEST(GpuMiniEncoder, ResidentMatchesStreamedAcrossPrompts) {
+  const auto student = env_path("MOSS_TE_MINI", "");
+  const auto projection = env_path("MOSS_TE_MINI_PROJECTION", "");
+  if (student.empty() || projection.empty()) GTEST_SKIP() << "set MOSS_TE_MINI and MOSS_TE_MINI_PROJECTION";
+  const QuantTextModel model(student, projection);
+  mi::runtime::StreamSet streams;
+  const std::vector<Ids> a = {{1, 2, 3, 4, 5, 6, 7}, {42, 100, 27}};
+  const std::vector<Ids> b = {{97, 123, 28, 57, 2, 4, 6}, {1, 3, 5}};
+  const auto lengths = lengths_of(a);
+  EncoderOptions vo;
+  vo.source = WeightSource::kVramResident;
+  vo.weight_buffers = 0;
+  const auto persistent = TextEncoder::persistent_bytes(model);
+  const auto need = persistent + TextEncoder::workspace_bytes(model, lengths, vo);
+  if (mi::runtime::DeviceArena::free_device_bytes() < need + (std::size_t{256} << 20)) {
+    GTEST_SKIP() << "need " << (need >> 20) << " MiB for the resident student and projection";
+  }
+  std::vector<Bf16> ref_a, ref_b;
+  {
+    mi::runtime::DeviceArena scratch(TextEncoder::workspace_bytes(model, lengths));
+    TextEncoder streamed(model, scratch, streams.compute());
+    ref_a = streamed.encode_to_host(a);
+    ref_b = streamed.encode_to_host(b);
+    EXPECT_EQ(scratch.high_water(), scratch.capacity());
+  }
+  mi::runtime::DeviceArena arena(need);
+  TextEncoder resident(model, arena, streams.compute(), vo);
+  resident.preload_vram();
+  EXPECT_EQ(arena.persistent_used(), persistent);
+  EXPECT_EQ(resident.vram_resident_bytes(), persistent);
+  const auto check = [&](const std::vector<Ids>& ids, const std::vector<Bf16>& ref) {
+    arena.reset_high_water();
+    const auto got = resident.encode_to_host(ids);
+    ASSERT_EQ(got.size(), ref.size());
+    for (std::size_t i = 0; i < ref.size(); ++i) expect_identical("student projection", got[i], ref[i]);
+    EXPECT_EQ(resident.last_stats().weight_bytes, 0u);
+    EXPECT_EQ(arena.high_water(), need);
+    EXPECT_EQ(arena.used(), persistent);
+  };
+  check(a, ref_a);
+  std::atomic<bool> cancel{false};
+  mi::qwen35_text::EncodeOptions eo;
+  eo.cancel = &cancel;
+  eo.layer_hook = [&](int layer, const mi::Tensor&, cudaStream_t) {
+    if (layer == 5) cancel.store(true);
+  };
+  EXPECT_THROW(resident.encode_to_host(b, eo), mi::qwen35_text::Cancelled);
+  EXPECT_EQ(arena.used(), persistent);
+  check(b, ref_b);
+  check(a, ref_a);
 }
 
 // One fixture per file: model, streams, arena sized for all 14 golden sequences with 3 buffers.

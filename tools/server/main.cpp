@@ -787,6 +787,7 @@ class Server {
            ",\"vision_references\":" + tf(caps & MI_CAP_VISION_REFERENCES) +
            ",\"vision_guidance\":" + tf(caps & MI_CAP_VISION_GUIDANCE) +
            ",\"bf16_fast\":" + tf(caps & MI_CAP_BF16_FAST) +
+           ",\"mini_encoder\":" + tf(caps & MI_CAP_MINI_ENCODER) +
            "},\"values\":{" + values + "},\"probe\":{\"driver_cuda_version\":" +
            std::to_string(probe.driver_cuda_version) + ",\"runtime_cuda_version\":" + std::to_string(probe.runtime_cuda_version) +
            ",\"driver_compatible\":" + tf(probe.driver_compatible) + ",\"device_count\":" + std::to_string(probe.device_count) +
@@ -800,12 +801,13 @@ class Server {
   // load's parameters (also check's "load"): the strings, then the struct pointing into them (never copied).
   struct EngineRequest {
     mi_engine_params e{};
-    std::optional<std::string> model, cache_dir, dit_file, te_file, vae_file, te, distill;
+    std::optional<std::string> model, cache_dir, dit_file, te_file, vae_file, te, distill, mini_projection;
   };
   static void engine_request(const Params& p, EngineRequest& r) {
     p.only({"model", "mode", "device", "vram_budget_bytes", "vram_reserve_bytes", "host_ram_budget_bytes", "cache_dir",
             "embedding_cache", "direct_io", "block_path", "dit_file", "text_encoder_file", "vae_file", "tier", "attention",
-            "lora_strict", "time_embedding_file", "distill", "certificate_dirs", "dit_direct_io", "te_host_pin", "bf16_fast"});
+            "lora_strict", "time_embedding_file", "distill", "certificate_dirs", "dit_direct_io", "te_host_pin",
+            "bf16_fast", "mini_encoder_projection"});
     mi_engine_params& e = r.e;
     if (const mi_status s = mi_engine_params_init(&e, sizeof e); s != MI_OK) throw_status(s);
     r.model = p.string("model");
@@ -828,6 +830,9 @@ class Server {
     if (r.dit_file) e.dit_file = r.dit_file->c_str();
     if (r.te_file) e.text_encoder_file = r.te_file->c_str();
     if (r.vae_file) e.vae_file = r.vae_file->c_str();
+    // The Mini Encoder projection of a student text encoder (MI_CAP_MINI_ENCODER).
+    r.mini_projection = p.string("mini_encoder_projection");
+    if (r.mini_projection) e.mini_encoder_projection = r.mini_projection->c_str();
     const std::optional<mi_tier> tier = p.name("tier", mi::server::kTierNames);
     if (const auto v = p.name("attention", mi::server::kAttentionNames)) e.attention = *v;
     if (const auto v = p.boolean("lora_strict")) e.lora_strict = *v ? 1 : 0;

@@ -204,6 +204,7 @@ inline void check_option_paths(const PipelineOptions& o) {
       {&o.cache_dir, "cache_dir"},
       {&o.dit_file, "dit_file"},
       {&o.text_encoder_file, "text_encoder_file"},
+      {&o.mini_encoder_projection, "mini_encoder_projection"},
       {&o.vae_file, "vae_file"},
       {&o.time_embedding_file, "time_embedding_file"}};
   for (const auto& [path, what] : paths) util::check_user_path(*path, what);
@@ -313,6 +314,7 @@ inline std::unique_ptr<DitSource> open_dit_file(const std::filesystem::path& fil
 struct TeSource {
   std::filesystem::path path;  // the bundle's text_encoder directory or the file
   util::FileInfo stamp;        // the file's when it was opened (file only: Impl::check_component_files)
+  util::FileInfo projection_stamp;
   const weights::ModelIndex* index = nullptr;           // the bundle's (bf16)
   std::unique_ptr<qwen35_text::QuantTextModel> model;   // file only
   qwen35_text::Precision precision = qwen35_text::Precision::kBF16;
@@ -568,6 +570,9 @@ struct Pipeline::Impl {
   // read, so the folders need hold only their configs. The key carries the replaced set, so an index without a
   // component never serves a call that needs it.
   Bundle& bundle(const std::filesystem::path& dir, double& load_s) {
+    if (!options.mini_encoder_projection.empty() && options.text_encoder_file.empty()) {
+      throw std::invalid_argument("Mini Encoder projection needs a student text encoder (--te)");
+    }
     weights::ComponentSet replaced;
     if (!options.text_encoder_file.empty()) replaced.add(weights::Component::kTextEncoder);
     if (!options.dit_file.empty()) replaced.add(weights::Component::kTransformer);
@@ -607,7 +612,9 @@ struct Pipeline::Impl {
     }
     if (!options.text_encoder_file.empty()) {
       const auto it = te_sources.find(file_key(options.text_encoder_file));
-      if (it != te_sources.end() && changed(options.text_encoder_file, it->second->stamp)) gone.insert(it->second.get());
+      if (it != te_sources.end() && (changed(options.text_encoder_file, it->second->stamp) ||
+          (!options.mini_encoder_projection.empty() &&
+           changed(options.mini_encoder_projection, it->second->projection_stamp)))) gone.insert(it->second.get());
     }
     if (!options.vae_file.empty() && vae_file && changed(options.vae_file, vae_file_stamp)) {
       // The decoder's source, and the encoder sources that read the file (its own encoder, or the header that sent a
@@ -718,17 +725,28 @@ struct Pipeline::Impl {
     return cached_te(file_key(path), load_s, [&] {
       const util::FileInfo stamp = util::file_info(path);  // before it is read, as open_dit_file
       if (!stamp.regular()) throw std::invalid_argument("text encoder file not found: " + util::path_utf8(path));
-      weights::check_supported_text_encoder_file(path);
       auto t = std::make_unique<TeSource>();
       t->path = path;
       t->stamp = stamp;
-      t->model = model_file_errors(path, [&] { return std::make_unique<qwen35_text::QuantTextModel>(path); });
+      const auto& projection = options.mini_encoder_projection;
+      if (projection.empty()) {
+        weights::check_supported_text_encoder_file(path);
+        t->model = model_file_errors(path, [&] { return std::make_unique<qwen35_text::QuantTextModel>(path); });
+      } else {
+        t->projection_stamp = util::file_info(projection);
+        if (!t->projection_stamp.regular()) throw std::invalid_argument("Mini Encoder projection file not found: " + util::path_utf8(projection));
+        t->model = model_file_errors(path, [&] { return std::make_unique<qwen35_text::QuantTextModel>(path, projection); });
+      }
       t->precision = t->model->precision();
       // The file's identity joins its contents' (text_encoder_hash: names, shapes, size, mtime, header): a file
       // replaced with the same size and mtime (a copy that keeps them) never serves the old file's cached embeddings.
       Xxh64 h;
       const std::uint64_t parts[] = {text_encoder_hash(t->model->index()), stamp.volume, stamp.id, stamp.id_high};
       h.update(parts, sizeof parts);
+      if (!projection.empty()) {
+        const std::string key = "mini-projection/2:" + file_key(projection) + ":" + file_stamp(t->projection_stamp);
+        h.update(key.data(), key.size());
+      }
       t->identity = h.digest();
       return t;
     });

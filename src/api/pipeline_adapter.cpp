@@ -718,6 +718,12 @@ pipeline::PipelineOptions to_options(const mi_engine_params& p) {
       o.time_embedding_file = b.time_embedding;
     }
   }
+  if (given(p.mini_encoder_projection)) {
+    o.mini_encoder_projection = component(p.mini_encoder_projection, "mini_encoder_projection");
+    if (o.text_encoder_file.empty()) {
+      throw std::invalid_argument("mini_encoder_projection needs a student in text_encoder_file.");
+    }
+  }
   return o;
 }
 

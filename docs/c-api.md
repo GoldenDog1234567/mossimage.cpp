@@ -113,6 +113,7 @@ The weights load on the first `mi_generate()`, or earlier with `mi_engine_preloa
 | `dit_direct_io` | `MI_DIRECT_IO_AUTO` | how the DiT's load reads its files when `direct_io` is 0 (below) |
 | `te_host_pin` | `MI_TE_HOST_PIN_AUTO` | whether a host-resident text encoder may hold a pinned copy (`MI_CAP_TE_HOST_PIN`, below) |
 | `bf16_fast` | 0 | 1: use two-level FP16 for bf16 DiT block GEMMs (`MI_CAP_BF16_FAST`, sm_80+, `HIGH`). This is approximate and can change the image. |
+| `mini_encoder_projection` | NULL = none | a MOSS Image Mini Encoder projection (`MI_CAP_MINI_ENCODER`, below) for a student text encoder in `text_encoder_file` |
 
 The three sizes (`vram_budget_bytes`, `vram_reserve_bytes`, `host_ram_budget_bytes`) share one range rule: 0, or a value in [1 MiB, 1 TiB]. Anything else fails `mi_engine_create()` with `MI_ERR_INVALID_ARGUMENT`, naming the field.
 
@@ -137,6 +138,8 @@ Streamed DiT blocks (a DiT that does not fit the device) read buffered every ste
 | `MI_TE_HOST_PIN_OFF` (2) | never |
 
 A pinned copy whose allocation fails streams the encoder from its files instead; `MI_TEXT_TE_NOTE` says so.
+
+**Mini Encoder projections.** `mini_encoder_projection` (`MI_CAP_MINI_ENCODER`) names a MOSS Image Mini Encoder linear projection (safetensors) for a student text encoder: `text_encoder_file` holds a matching Qwen3.5 student (0.8B, 2B or 4B), and the projection maps the student's declared hidden-state taps to the 4096-wide conditioning the DiT expects. The projection's identity joins the embedding cache key. Without a projection, `text_encoder_file` must be a MOSS text encoder (Qwen3.5-9B).
 
 The three file fields are UTF-8 paths; NULL or `""` means the bundle's component. A path that does not exist, or names a directory, fails `mi_engine_create()` with `MI_ERR_INVALID_ARGUMENT`, naming the field. ComfyUI and quantized files are supported as component files only: `model_path` stays a bundle directory (`MI_CAP_MODEL_FILES`, not `MI_CAP_COMFYUI_MODELS`).
 
@@ -174,7 +177,7 @@ A launcher can load the models before the first generation, and free the GPU wit
 - the DiT, as the plan keeps it. When the plan parks the DiT for the text encoder, it is not loaded: a generation that encodes a new prompt would evict it first. `MI_TEXT_PRELOAD_NOTE` says so;
 - the VAE decoder, and the VAE encoder of a request that encodes an image (an init image below strength 1 or with a mask, control images, or a hires fix);
 - the request's LoRAs and control adapter;
-- a host-resident text encoder's copy. A VRAM-resident text encoder loads on the first prompt that needs encoding.
+- a host-resident text encoder's copy. A VRAM-resident text encoder loads on the first prompt that needs encoding, including the projection when using a Mini Encoder.
 
 The request is planned as `mi_generate()` plans it: size, steps, CFG, LoRAs, control adapter, and the prompt's length, which sizes the workspaces. `params` NULL means the defaults. A NULL or blank prompt is allowed here only, and plans for a short prompt. `mi_gen_params_validate()` checks a generation's request and so requires a prompt: validate a preload request as a copy with a stand-in prompt. Everything else is checked as for `mi_generate()`, with the same failures. The embedding cache is not consulted: the text encoder is planned as for a new prompt. A following `mi_generate()` with the same plan reuses the preloaded DiT (`mi_memory_stats.dit_loads` 0) if it stayed resident, and gives the same image bits as without the preload.
 - It occupies the engine like a generation: `MI_ERR_BUSY` while a job runs, and `mi_cancel()` stops it between models and DiT weight groups. It then returns `MI_CANCELLED` with a result. The engine stays usable and keeps what was loaded before the cancel; a DiT whose load was cancelled is dropped.
@@ -659,6 +662,7 @@ mi_session_close(engine);
 | `MI_CAP_VISION_REFERENCES` | 0x200000 | set | [vision references](#vision-references) in the text encoder |
 | `MI_CAP_VISION_GUIDANCE` | 0x400000 | set | vision reference weights and step windows |
 | `MI_CAP_BF16_FAST` | 0x800000 | set | `mi_engine_params.bf16_fast`: two-level FP16 acceleration on sm_80+ |
+| `MI_CAP_MINI_ENCODER` | 0x1000000 | set | `mi_engine_params.mini_encoder_projection`: a Mini Encoder student's projection to the MOSS conditioning |
 
 `MI_CAP_TIERS` covers `TURBO` as well. `mi_engine_params.dit_direct_io` has no bit of its own: it comes with the 160-byte `mi_engine_params`, which every library with `MI_CAP_PRELOAD` accepts.
 
@@ -696,11 +700,13 @@ Without a usable copy, `mi_probe()` still returns `MI_OK` with the reason in `cu
 
 ## Struct sizes
 
-A versioned struct only grows at the end, so a program built against an older header passes a smaller `struct_size`. The library accepts every size the struct has had:
+**Earlier Pascal branch builds:** rebuild C clients and update FFI bindings that used `mini_encoder_projection` at offset 160. Upstream 2.4 uses that offset for `bf16_fast`. This branch now puts the pointer at offset 168. Server parameter names are unchanged.
+
+A versioned struct only grows at the end, so a program built against an older upstream header passes a smaller `struct_size`. The library accepts these sizes:
 
 | Struct | Accepted `struct_size` |
 |---|---|
-| `mi_engine_params` | 80 (the 0.1.0 size, up to `_reserved1`), 120 (an earlier 0.2.0 header, up to `_reserved2`), 136 (0.2.0 and 1.0.0, up to `distill_dir`), 160 (2.0.0–2.3.1), 168 (2.4.0, with `bf16_fast`) |
+| `mi_engine_params` | 80 (the 0.1.0 size, up to `_reserved1`), 120 (an earlier 0.2.0 header, up to `_reserved2`), 136 (0.2.0 and 1.0.0, up to `distill_dir`), 160 (2.0.0–2.3.1), 168 (upstream 2.4.0, with `bf16_fast`), 176 (with `mini_encoder_projection`) |
 | `mi_gen_params` | 168 (the 0.1.0 size, up to `user_data`), 240 (an earlier 0.2.0 header, up to `_reserved2`), 320 (0.2.0 and 1.0.0, up to `distill_dir`), 376 (2.0.0, up to `step_cache_threshold`), 408 (2.1.0, with the reference images and `lora_placement`), 448 (with the vision references), 464 (2.3.0, with `vision_start` and `vision_stop`) |
 | `mi_timings` (output) | 104 (the 0.1.0 size, up to `vae_load_s`), 128 (0.2.0 and 1.0.0, up to `image_ops_s`), 144 (2.0.0) |
 | `mi_memory_stats` (output) | 56 (1.0.0, up to `host_private_peak_bytes`), 80 (2.0.0) |
@@ -733,7 +739,7 @@ The enums are 4 bytes. ABI 1 is defined by this table: a change to an existing e
 |---|---|---|
 | `mi_device_info` | 592 | `struct_size` 0, `index` 8, `name[256]` 12, `pci_bus_id[32]` 268, `compute_major` 300, `compute_minor` 304, `_reserved0` 308, `total_memory_bytes` 312, `free_memory_bytes` 320, `supported` 328, `unsupported_reason[256]` 332, `_reserved1` 588 |
 | `mi_probe_info` | 1624 | `struct_size` 0, `driver_cuda_version` 8, `runtime_cuda_version` 12, `driver_compatible` 16, `device_count` 20, `supported_device_count` 24, `build_flavour[16]` 28, `recommended_flavour[16]` 44, `message[512]` 60, `_reserved0` 572; then `cublaslt_source[16]` 576, `cublaslt_version` 592, `_reserved1` 596, `cublaslt_path[512]` 600, `cublaslt_error[512]` 1112 |
-| `mi_engine_params` | 168 | `struct_size` 0, `model_path` 8, `model_format` 16, `mode` 20, `device_index` 24, `_reserved0` 28, `vram_budget_bytes` 32, `vram_reserve_bytes` 40, `host_ram_budget_bytes` 48, `cache_dir` 56, `embedding_cache` 64, `direct_io` 68, `block_path` 72, `_reserved1` 76; then `dit_file` 80, `text_encoder_file` 88, `vae_file` 96, `tier` 104, `attention` 108, `lora_strict` 112, `_reserved2` 116; then `time_embedding_file` 120, `distill_dir` 128; then `certificate_dirs` 136, `certificate_dirs_count` 144, `dit_direct_io` 152, `te_host_pin` 156 (160 bytes); then `bf16_fast` 160, `_reserved3` 164 (168 bytes) |
+| `mi_engine_params` | 176 | `struct_size` 0, `model_path` 8, `model_format` 16, `mode` 20, `device_index` 24, `_reserved0` 28, `vram_budget_bytes` 32, `vram_reserve_bytes` 40, `host_ram_budget_bytes` 48, `cache_dir` 56, `embedding_cache` 64, `direct_io` 68, `block_path` 72, `_reserved1` 76; then `dit_file` 80, `text_encoder_file` 88, `vae_file` 96, `tier` 104, `attention` 108, `lora_strict` 112, `_reserved2` 116; then `time_embedding_file` 120, `distill_dir` 128; then `certificate_dirs` 136, `certificate_dirs_count` 144, `dit_direct_io` 152, `te_host_pin` 156 (160 bytes); then `bf16_fast` 160, `_reserved3` 164 (168 bytes); then `mini_encoder_projection` 168 (176 bytes) |
 | `mi_progress` | 56 | `struct_size` 0, `phase` 8, `step` 12, `total_steps` 16, `_reserved0` 20, `step_seconds` 24, `elapsed_seconds` 32; then `fraction` 40, `eta_seconds` 48 |
 | `mi_gen_params` | 320 | `struct_size` 0, `prompt` 8, `negative_prompt` 16, `width` 24, `height` 28, `steps` 32, `_reserved0` 36, `cfg` 40, `shift` 48, `seed` 56, `uncond_skip_layers` 64, `uncond_skip_layers_count` 72, `slg_layers` 80, `slg_layers_count` 88, `slg_scale` 96, `slg_start` 104, `slg_stop` 112, `max_sequence_length` 120, `sampler` 124, `progress_callback` 128, `plan_callback` 136, `preview_callback` 144, `preview_interval` 152, `_reserved1` 156, `user_data` 160; then `scheduler` 168, `noise_layout` 172, `noise_source` 176, `save_metadata` 180, `flow_multiplier` 184, `eta` 192, `s_noise` 200, `dataspace_path` 208, `loras` 216, `loras_count` 224, `include_prompts` 232, `_reserved2` 236; then `init_image` 240, `init_image_path` 248, `mask` 256, `mask_path` 264, `mask_encoding` 272, `resize` 276, `denoise_strength` 280, `hires_width` 288, `hires_height` 292, `hires_strength` 296, `hires_steps` 304, `_reserved3` 308, `distill_dir` 312; then `control_adapter` 320, `control_lora_strength` 328, `control_images` 336, `control_images_count` 344, `cfg_truncation` 352, `step_cache` 360, `_reserved4` 364, `step_cache_threshold` 368; then `reference_images` 376, `reference_images_count` 384, `reference_max_edge` 392, `_reserved5` 396, `lora_placement` 400, `_reserved6` 404 (408 bytes); then `vision_images` 408, `vision_images_count` 416, `vision_max_pixels` 424, `vision_weight` 432, `vision_in_negative` 440, `_reserved7` 444 (448 bytes); then `vision_start` 448, `vision_stop` 456 (464 bytes) |
 | `mi_lora` | 16 | `path` 0, `strength` 8 (array element, no `struct_size`: frozen as it is) |
@@ -781,6 +787,7 @@ History, all with `MI_ABI_VERSION` 1:
 - 2.1.0, reference images and LoRA placement (additive): `mi_gen_params` grew to 408 bytes (`reference_images`, `reference_images_count`, `reference_max_edge`, `_reserved5`, `lora_placement`, `_reserved6`), as trailing fields; the 376-byte layout stays accepted (no reference images, the default placement). `mi_reference_image` (24 bytes), `mi_lora_placement`, `MI_CAP_REFERENCE_IMAGES` (0x80000), `MI_TEXT_REFERENCES` (19) and `MI_MESSAGE_REFERENCE_WARNING` (5) were added.
 - 2.3.0, vision references (additive): `mi_gen_params` grew to 448 bytes (`vision_images`, `vision_images_count`, `vision_max_pixels`, `vision_weight`, `vision_in_negative`, `_reserved7`) with `MI_CAP_VISION_REFERENCES` (0x200000), then to 464 (`vision_start`, `vision_stop`) with `MI_CAP_VISION_GUIDANCE` (0x400000), as trailing fields; the earlier layouts stay accepted. `vision_weight` now guides the sampling at every size; in the first prereleases it faded the images toward gray ([Vision references](#vision-references)).
 - 2.4.0, 2-level FP16 BF16 acceleration (additive): `mi_engine_params` grew to 168 bytes (`bf16_fast`, `_reserved3`) with `MI_CAP_BF16_FAST` (0x800000), as trailing fields; the 160-byte and earlier layouts stay accepted (running without `bf16_fast`).
+- Pascal branch extension to 2.4.0: `mi_engine_params` grew to 176 for [Mini Encoder projections](#engine) (`MI_CAP_MINI_ENCODER`, 0x1000000).
 
 ## Symbol visibility
 
