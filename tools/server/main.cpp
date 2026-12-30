@@ -2,8 +2,9 @@
 // built only on the public C API (mossinfer.h).
 //
 // Threads: the main thread reads and answers requests; a job (generate, preload, release) runs on one worker thread, so
-// cancel and status are answered while it runs; an inspect runs on a short-lived thread of its own. An open component
-// session (session_open .. session_close) has one persistent worker thread of its own that runs its calls in order. Every protocol
+// cancel and status are answered while it runs; an inspect runs on a short-lived thread of its own. An idle timer can
+// unload the engine while the main thread blocks on stdin. An open component session (session_open .. session_close)
+// has one persistent worker thread of its own that runs its calls in order. Every protocol
 // line goes through emit() under one mutex. stdout carries protocol lines only: at startup the protocol stream gets
 // a private, non-inheritable copy of fd 1 and fd 1 is pointed at stderr (or at the null device when stderr is
 // unusable), so anything else printing to stdout (the engine, a library) never reaches the protocol stream.
@@ -54,6 +55,9 @@
 #include <signal.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #ifdef __linux__
 #include <sys/prctl.h>
 #endif
@@ -617,9 +621,26 @@ bool test_refuse_pin() {
 #endif
 }
 
+// A launcher with its own job queue can own the timeout instead (0). No polling while stdin is idle.
+std::optional<std::chrono::seconds> idle_timeout() {
+#ifdef _WIN32
+  char buffer[32] = {};
+  if (GetEnvironmentVariableA("MOSS_IDLE_UNLOAD_SECONDS", buffer, sizeof buffer) >= sizeof buffer) return std::nullopt;
+  const char* value = buffer;
+#else
+  const char* value = std::getenv("MOSS_IDLE_UNLOAD_SECONDS");
+#endif
+  if (value == nullptr || *value == '\0') return std::chrono::hours(1);
+  const char* end = value + std::char_traits<char>::length(value);
+  unsigned seconds = 0;
+  const auto [ptr, ec] = std::from_chars(value, end, seconds);
+  if (ec != std::errc() || ptr != end || seconds > 86400) return std::nullopt;
+  return std::chrono::seconds(seconds);
+}
+
 class Server {
  public:
-  explicit Server(Output& out) : out_(out), refuse_pin_(test_refuse_pin()) {}
+  Server(Output& out, std::chrono::seconds timeout) : out_(out), refuse_pin_(test_refuse_pin()), timeout_(timeout) {}
   ~Server() { stop(); }
 
   // Returns false when the server should exit (shutdown).
@@ -652,8 +673,15 @@ class Server {
       }
       const Params params(doc.find("params"));
       const std::string& m = method->as_string();
+      if (m == "shutdown") {
+        params.only({});
+        stop();
+        out_.emit("{\"id\":" + id + ",\"result\":{}}");
+        return false;
+      }
+      // Serialize dispatch with idle teardown. A worker publishes idle under this lock before it can be joined.
+      std::unique_lock<std::mutex> lock(idle_mu_);
       std::optional<std::string> result;  // none: answered later, by the worker (release) or an inspect's thread
-      bool keep_running = true;
       if (m == "hello") result = hello(params);
       else if (m == "load") result = load(params, id);
       else if (m == "generate") result = generate(params, id);
@@ -677,16 +705,11 @@ class Server {
       else if (m == "run_end") result = run_end(params, id);
       else if (m == "vae_encode") result = vae_encode(params, id);
       else if (m == "vae_decode") result = vae_decode(params, id);
-      else if (m == "shutdown") {
-        params.only({});
-        stop();
-        result = "{}";
-        keep_running = false;
-      } else {
+      else {
         throw RequestError("method_not_found", "unknown method \"" + m + "\"");
       }
+      lock.unlock();
       if (result) out_.emit("{\"id\":" + id + ",\"result\":" + *result + "}");
-      return keep_running;
     } catch (const RequestError& e) {
       out_.emit("{\"id\":" + id + ",\"error\":" + error_json(e.code, e.what()) + "}");
     } catch (const std::exception& e) {
@@ -698,6 +721,14 @@ class Server {
   // Cancels a running job, closes an open session (its calls cancelled), waits for the job and for the inspects (they
   // have no cancel: each reads one file's header and small tensors), and releases the engine.
   void stop() {
+    if (idle_thread_.joinable()) {
+      {
+        const std::lock_guard<std::mutex> lock(idle_mu_);
+        stopping_ = true;
+      }
+      idle_cv_.notify_one();
+      idle_thread_.join();
+    }
     request_cancel();  // first: the session's close waits for a running generation without cancelling it
     close_session(nullptr);
     join_worker();
@@ -844,29 +875,41 @@ class Server {
     e.tier = *tier;
   }
 
-  std::string load(const Params& p, const std::string& id) {
-    EngineRequest r;
-    engine_request(p, r);
-    if (generating()) throw busy_error();
-    const mi_engine_params& e = r.e;
-    const std::string& model = *r.model;
-    // The old engine goes first: two engines would hold two arenas. Its session is closed first.
-    close_session(nullptr);
-    join_worker();
-    mi_engine_free(engine_);
-    engine_ = nullptr;
-    model_.clear();
+  void create_engine(const mi_engine_params& e) {
     mi_engine* engine = nullptr;
     if (const mi_status s = mi_engine_create(&e, &engine); s != MI_OK) {
       throw RequestError(status_code(s), protocol_names(mi_last_error_message()));
     }
     engine_ = engine;
-    model_ = model;
-    mode_ = e.mode;
-    out_.log("info", "engine created for " + model_ + " (mode " + mode_name(mode_) + ", device " +
+    reset_idle_timer();
+  }
+
+  // Only an idle unload retains the last successful load's settings. The strings behind e stay at fixed addresses.
+  void require_engine(bool resume = true) {
+    if (engine_ != nullptr) return;
+    if (!resume || !selection_) throw RequestError("no_engine", "no model loaded; send \"load\" first");
+    create_engine(selection_->e);
+  }
+
+  std::string load(const Params& p, const std::string& id) {
+    auto r = std::make_unique<EngineRequest>();
+    engine_request(p, *r);
+    if (generating()) throw busy_error();
+    if (timeout_.count() && !idle_thread_.joinable()) idle_thread_ = std::thread([this] { watch_idle(); });
+    const mi_engine_params& e = r->e;
+    const std::string& model = *r->model;
+    // The old engine goes first: two engines would hold two arenas. Its session is closed first.
+    close_session(nullptr);
+    join_worker();
+    mi_engine_free(engine_);
+    engine_ = nullptr;
+    selection_.reset();
+    create_engine(e);
+    selection_ = std::move(r);
+    out_.log("info", "engine created for " + model + " (mode " + mode_name(e.mode) + ", device " +
                          std::to_string(e.device_index) + "); weights load on the first generate",
              id);
-    return "{\"model\":" + str(model_) + ",\"mode\":\"" + mode_name(mode_) + "\",\"device\":" + std::to_string(e.device_index) + "}";
+    return "{\"model\":" + str(model) + ",\"mode\":\"" + mode_name(e.mode) + "\",\"device\":" + std::to_string(e.device_index) + "}";
   }
 
   std::string generate(const Params& p, const std::string& id) {
@@ -1070,7 +1113,7 @@ class Server {
 
   // Starts a job on the worker. The request is checked first (no engine or GPU needed), then the server's state.
   std::string start(std::unique_ptr<Work> w, const std::string& id, Kind kind) {
-    if (engine_ == nullptr) throw RequestError("no_engine", "no model loaded; send \"load\" first");
+    require_engine(kind != Kind::kRelease);  // never wake an unloaded engine just to release it
     if (generating()) throw busy_error();
     // A job and a session call never run at once (the engine has one cancel flag: a session's cancel must never reach
     // a job, nor a job's a session call).
@@ -1129,7 +1172,7 @@ class Server {
                         : kind == Kind::kRelease  ? "releasing"
                                                   : "generating";
     std::string s = "{\"state\":\"" + std::string(state) + "\"";
-    if (engine_ != nullptr) s += ",\"model\":" + str(model_) + ",\"mode\":\"" + mode_name(mode_) + "\"";
+    if (engine_ != nullptr) s += ",\"model\":" + str(*selection_->model) + ",\"mode\":\"" + mode_name(selection_->e.mode) + "\"";
     if (running) {
       // generating_id names the running job of any kind (the field predates preload and release).
       s += ",\"generating_id\":" + job_->id;
@@ -1430,15 +1473,49 @@ class Server {
     return out + "}";
   }
 
+  // The timer and request loop hold idle_mu_. An open session owns live handles, even between component calls.
+  void reset_idle_timer() {
+    deadline_ = std::chrono::steady_clock::now() + timeout_;
+    idle_cv_.notify_one();
+  }
+
+  void finish_job() {
+    const std::lock_guard<std::mutex> lock(idle_mu_);
+    running_.store(false);
+    reset_idle_timer();
+  }
+
+  void watch_idle() {
+    std::unique_lock<std::mutex> lock(idle_mu_);
+    while (!stopping_) {
+      if (engine_ == nullptr || generating() || session_) {
+        idle_cv_.wait(lock);
+      } else if (const auto deadline = deadline_; std::chrono::steady_clock::now() < deadline) {
+        idle_cv_.wait_until(lock, deadline);
+      } else {
+        unload_engine();
+      }
+    }
+  }
+
+  void unload_engine() {
+    join_worker();
+    if (engine_ == nullptr) return;
+    mi_engine_free(engine_);
+    engine_ = nullptr;
+#ifdef __GLIBC__
+    // The sidecar stays alive for inspection. Return free pages in worker arenas after large LoRA merges too.
+    malloc_trim(0);
+#endif
+  }
+
   std::string unload(const Params& p) {
     p.only({});
     if (generating()) throw busy_error();
     close_session(nullptr);
-    join_worker();
     const bool had = engine_ != nullptr;
-    mi_engine_free(engine_);
-    engine_ = nullptr;
-    model_.clear();
+    unload_engine();
+    selection_.reset();
     return std::string("{\"unloaded\":") + tf(had) + "}";
   }
 
@@ -1729,7 +1806,7 @@ class Server {
       request_params(pp, plan, true);
       sp.plan_request = &plan.params;
     }
-    if (engine_ == nullptr) throw RequestError("no_engine", "no model loaded; send \"load\" first");
+    require_engine();
     if (session_ != nullptr) throw RequestError("busy", "a component session is open; send \"session_close\" first");
     auto s = std::make_unique<Session>();
     s->out = &out_;
@@ -1755,6 +1832,7 @@ class Server {
     if (session_ == nullptr) return std::string("{\"closed\":false}");
     if (generating()) throw session_busy_error();
     close_session(&id);
+    reset_idle_timer();
     return std::nullopt;
   }
 
@@ -2565,7 +2643,7 @@ class Server {
     } else {
       line += ",\"error\":" + error_json(status_code(s), protocol_names(mi_last_error_message())) + "}";
     }
-    running_.store(false);  // idle before the answer goes out, as for done
+    finish_job();  // idle before the answer goes out, as for done
     out_.emit(line);
   }
 
@@ -2599,7 +2677,7 @@ class Server {
     done += ",\"warnings\":" + warnings_json(r, w.params);
     mi_result_free(r);
     // Idle before the done line goes out: a client may send the next generate as soon as it reads it.
-    running_.store(false);
+    finish_job();
     out_.emit(done + "}");
   }
 
@@ -2621,8 +2699,13 @@ class Server {
   std::unique_ptr<Session> session_;  // the open component session (the request loop's)
   const bool refuse_pin_;              // test_refuse_pin()
   mi_engine* engine_ = nullptr;
-  std::string model_;
-  mi_mode mode_ = MI_MODE_BALANCED;
+  std::unique_ptr<EngineRequest> selection_;
+  const std::chrono::seconds timeout_;
+  std::chrono::steady_clock::time_point deadline_;
+  std::thread idle_thread_;
+  std::mutex idle_mu_;
+  std::condition_variable idle_cv_;
+  bool stopping_ = false;
   std::unique_ptr<Job> job_;
   std::thread worker_;
   std::list<std::unique_ptr<Inspection>> inspections_;  // the main thread's: started, reaped and joined there
@@ -2786,6 +2869,11 @@ int main(int argc, char** argv) {
                  "  --parent-pid <pid>  exit when process <pid> (the launcher) exits\n");
     return a == "-h" || a == "--help" ? 0 : 2;
   }
+  const auto timeout = idle_timeout();
+  if (!timeout) {
+    std::fprintf(stderr, "moss-server: MOSS_IDLE_UNLOAD_SECONDS must be an integer from 0 to 86400\n");
+    return 2;
+  }
   std::FILE* proto = claim_stdout();
   if (proto == nullptr) {
     std::fprintf(stderr, "moss-server: cannot set up the protocol stream\n");
@@ -2802,7 +2890,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "moss-server: shared-memory sweep failed: %s\n", e.what());
   }
   Output out(proto);
-  Server server(out);
+  Server server(out, *timeout);
   std::string line;
   bool too_long = false;
   while (read_line(line, too_long)) {

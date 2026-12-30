@@ -148,10 +148,10 @@ class Server:
     `stderr`: None captures it in a temporary file; anything else is passed to Popen (DEVNULL, STDOUT). `preexec_fn`
     runs in the child before exec (POSIX), e.g. to close fd 2."""
 
-    def __init__(self, args=(), stderr=None, preexec_fn=None):
+    def __init__(self, args=(), stderr=None, preexec_fn=None, env=None):
         self.stderr = tempfile.TemporaryFile() if stderr is None else None
         self.proc = subprocess.Popen([SERVER, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=self.stderr if stderr is None else stderr, preexec_fn=preexec_fn)
+                                     stderr=self.stderr if stderr is None else stderr, preexec_fn=preexec_fn, env=env)
         self.lines = queue.Queue()
         self.bad_lines = []
         self.reader = threading.Thread(target=self._read, daemon=True)
@@ -1006,6 +1006,12 @@ class CpuProtocolTest(ProtocolTestBase):
         self.server.proc.stdin.close()
         self.assertEqual(self.server.proc.wait(timeout=TIMEOUT), 0)
 
+    def test_idle_unload_setting(self):
+        for value in ("0", "3600", "86400", "-1", "1s", "86401"):
+            result = subprocess.run([SERVER], input=b'', capture_output=True, timeout=TIMEOUT,
+                                    env=dict(os.environ, MOSS_IDLE_UNLOAD_SECONDS=value))
+            self.assertEqual(result.returncode, 0 if value in ("0", "3600", "86400") else 2, value)
+
     def test_version_flag(self):
         out = subprocess.run([SERVER, "--version"], capture_output=True, timeout=TIMEOUT)
         self.assertEqual(out.returncode, 0)
@@ -1121,6 +1127,28 @@ class CpuProtocolTest(ProtocolTestBase):
 
 @unittest.skipUnless(GPU, "set MOSSINFER_GPU_TESTS=1 (and hold the GPU lock) for the GPU tests")
 class GpuProtocolTest(ProtocolTestBase):
+    def test_idle_unload_and_resume(self):
+        # Creating an engine and a session needs a GPU but neither reads model weights.
+        server = Server(env=dict(os.environ, MOSS_IDLE_UNLOAD_SECONDS="1"))
+        self.addCleanup(server.close)
+        params = {"model": self.fake_bundle(), "tier": "reference", "mode": "min_memory"}
+        self.assertIn("result", server.call("load", params))
+        time.sleep(0.6)
+        self.assertEqual(server.call("status")["result"]["state"], "idle")
+        time.sleep(0.7)  # status must not keep the engine alive
+        self.assertEqual(server.call("status")["result"], {"state": "unloaded"})
+        self.assertIn("result", server.call("session_open"))
+        time.sleep(1.3)  # keep the session's handles valid even between calls
+        state = server.call("status")["result"]
+        self.assertEqual((state["model"], state["mode"]), (params["model"], params["mode"]))
+        self.assertIn("session", state)
+        self.assertTrue(server.call("session_close")["result"]["closed"])
+        self.assertEqual(server.call("status")["result"]["state"], "idle")
+        time.sleep(1.3)
+        self.assertEqual(server.call("status")["result"], {"state": "unloaded"})
+        self.assertFalse(server.call("unload")["result"]["unloaded"])
+        self.assertError(server.call("session_open", id="closed"), "no_engine", "closed")
+
     def load_base(self, tier="reference"):
         base = os.path.join(WEIGHTS, "base")
         if not os.path.isdir(os.path.join(base, "transformer")):
