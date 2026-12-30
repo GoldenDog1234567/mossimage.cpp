@@ -5,11 +5,10 @@ older NVIDIA cards): a standalone program in its own package (`mossinfer-VERSION
 `mossinfer-VERSION-windows-vulkan-x86_64.zip`) that needs a Vulkan driver and neither CUDA nor an NVIDIA driver. It is
 slower than CUDA; on a supported NVIDIA GPU, use `moss-infer`.
 
-It runs txt2img with the official Base and SFT bf16 files, the official euler sampler and schedule and classifier-free
-guidance with the uncond skip layers. The tier is `reference`. Everything else is refused with a message that names
-the option: other samplers and schedulers, LoRAs, img2img and inpainting, hires fix, control adapters, references,
-the lossy accelerators, quantized or GGUF files, and the CUDA memory options other than `--vram-budget`. The tokenizer, the seed's initial noise
-and the schedule are the engine's own, so a seed gives the same inputs as on CUDA.
+It runs txt2img, img2img and inpainting with the official Base and SFT bundles. Use the bundle's bf16 DiT
+(`reference`) or pass an INT8 ConvRot DiT with `--dit` (`high`). The weights determine the reported tier.
+The backend supports merged LoRAs, six samplers and seven schedulers. The defaults are `euler` and `moss`.
+The tokenizer, initial noise and schedules are shared with the CUDA engine.
 
 ```sh
 moss-infer-vulkan --model MOSS-Image/base --prompt "a red apple on a wooden table" --size 1024x1024 -o apple.png
@@ -18,7 +17,7 @@ moss-infer-vulkan --list-devices
 
 The flags are those of `moss-infer generate` that the backend runs, with the same defaults (`--negative`, `--size`,
 `--width`, `--height`, `--steps`, `--cfg`, `--shift`, `--seed`, `--skip-layers`, `--max-seq`, `--latent-out`,
-`--no-metadata`, `--quiet`, `--vram-budget`; `--tier` accepts `reference`), checked with the engine's limits and
+`--no-metadata`, `--quiet`, `--vram-budget`; `--tier` accepts `reference` or `high`), checked with the engine's limits and
 messages (at most 4.2 megapixels and 4096 pixels on a side, at most 10000 steps). `--device N` picks a device (default: the first usable one, a
 discrete GPU first) and `--kernels coop|coop-f16|plain` the kernels (default: the first in that order the device has);
 both are printed at the start of every run. Progress goes to stderr one line per event: `text encoder`, `denoise <step>/<steps>
@@ -30,7 +29,7 @@ request, 1 for any other failure. `--help` prints the usage to stdout, `--versio
 | Kernels | Needs | Used for |
 |---|---|---|
 | `coop` | Vulkan 1.3, `VK_KHR_cooperative_matrix` and `VK_KHR_shader_bfloat16` with 16x16x16 bf16 fragments, a compute subgroup size fixable at 32, 40 KiB of shared memory | GEMMs, attention and the VAE's convolutions on matrix cores |
-| `coop-f16` | the same with 16x16x16 f16 fragments instead of bf16 ones | devices with matrix cores but no bf16 fragments (Mesa's RADV exposes them only on RDNA4, for one): the GEMMs and attention on matrix cores, the VAE as `plain` |
+| `coop-f16` | the same with 16x16x16 f16 fragments instead of bf16 ones | GEMMs and attention on matrix cores; the VAE also uses f16 cooperative matrices when subgroup arithmetic is available, otherwise `plain` |
 | `plain` | Vulkan 1.2, buffer device addresses, 64-bit integers, 32 KiB of shared memory | every other device; no cooperative matrices, 16-bit arithmetic or particular subgroup size |
 
 `coop-f16` computes what `coop` computes. The weights and activations stay bf16; each GEMM operand row is scaled by a
@@ -45,12 +44,10 @@ The text encoder streams its 32 layers from the model files, one layer on the de
 of its 42 blocks on the device as fit next to the run's activations, from the driver's memory budget
 (`VK_EXT_memory_budget`). The other blocks stay in host memory and are copied on the transfer queue while the block
 before them runs. So a GPU with less than the DiT's 9.5 GiB still runs it, at the cost of host memory and bus traffic.
-The VAE decodes the whole image at once: about 1.6 GiB at 1024x1024, 3.1 GiB at 1456x1456 and 6 GiB at 2048x2048. A
-decode the device cannot hold is refused before the text encoder runs. The text encoder and the DiT are on the device
-one after the other, never together. `--vram-budget GiB` caps the device memory of the VAE and the DiT (their weights,
-the DiT's activations and the decode), as `moss-infer generate`'s does: the DiT's blocks past it stream, and a run it
-cannot hold with every block streamed, or whose decode it cannot hold, is refused before the text encoder runs. With
-`-o` the VAE's weights (about 0.1 GiB) count against it.
+The VAE can decode the whole image or use exact row bands. `--vae-tile 0` selects automatically; a positive multiple
+of 8 requests a band height in pixels. If even the smallest band cannot fit, the run is refused before text encoding.
+The text encoder and the DiT are on the device one after the other, never together. `--vram-budget GiB` caps the
+device memory budget for the VAE and DiT. With `-o` the decoder's weights count against it.
 
 Long operations are split into submits of bounded work, so no submit runs long enough to trip the Windows display
 driver's watchdog on a slow GPU.
