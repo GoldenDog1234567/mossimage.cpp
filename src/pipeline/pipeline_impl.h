@@ -34,6 +34,7 @@
 #include "models/lora/side_branch.h"
 #include "models/moss_dit/moss_dit.h"
 #include "models/moss_dit/nvfp4_support.h"
+#include "models/moss_dit/snapref.h"
 #include "models/qwen35_text/text_encoder.h"
 #include "models/qwen35_vision/vision_encoder.h"
 #include "pipeline/embedding_cache.h"
@@ -100,6 +101,9 @@ struct DenoiseStack {
   // Reference images (0: none): their tokens and latents ([128, h, w] fp32 each, uploaded for the prefill).
   std::int64_t ref_tokens = 0;
   int ref_images = 0;
+  const moss_dit::SnapAdapter* snap = nullptr;
+  bool snap_negative_keys = false;
+  bool snap_cached = false;
 };
 std::size_t denoise_stack_bytes(const DenoiseStack& d, moss_dit::BlockPath path, const moss_dit::ComputeConfig& config,
                                 const moss_dit::FusedRouteSnapshot& route);
@@ -214,7 +218,8 @@ inline void check_option_paths(const PipelineOptions& o) {
 inline void check_user_paths(const PipelineOptions& o, const Request& r) {
   check_option_paths(o);
   const std::pair<const std::filesystem::path*, const char*> paths[] = {
-      {&r.model, "model"}, {&r.dataspace_path, "dataspace_path"}, {&r.control.adapter, "control_adapter"}};
+      {&r.model, "model"}, {&r.dataspace_path, "dataspace_path"}, {&r.control.adapter, "control_adapter"},
+      {&r.snapref.adapter, "snapref_adapter"}};
   for (const auto& [path, what] : paths) util::check_user_path(*path, what);
   for (const lora::LoraSpec& l : r.loras) util::check_user_path(l.path, "loras");
 }
@@ -537,6 +542,12 @@ struct Pipeline::Impl {
   std::vector<weights::HostGroup> te_kept;
   const TeSource* te_kept_src = nullptr;
   bool te_kept_pinned = false;
+
+  // One bounded, unrotated host K/V bank. It survives arena recreation and can serve different prompt lengths.
+  struct SnapCache {
+    std::string key;
+    std::vector<std::uint16_t> kv;
+  } snap_cache;
 
   // Per generate() call.
   MemoryStats* mem = nullptr;

@@ -246,6 +246,7 @@ ReportParts report_parts(const Request& q, const Result& r, std::string_view lat
     << ", \"vae_encode\": " << num(t.encode_s) << ", \"image_ops\": " << num(t.image_ops_s);
   if (r.references.count > 0) {
     o << ", \"reference_encode\": " << num(t.reference_encode_s) << ", \"reference_prefill\": " << num(t.reference_prefill_s);
+    if (!r.references.snapref_bank.empty()) o << ", \"snapref_setup\": " << num(t.snapref_setup_s);
   }
   o << ", \"steps\": [";
   for (std::size_t i = 0; i < t.step_s.size(); ++i) o << (i ? ", " : "") << num(t.step_s[i]);
@@ -295,7 +296,13 @@ std::string references_json(const Request& q, const Result& r) {
   }
   o << "], \"tokens\": " << r.references.tokens << ", \"cache_bytes\": " << r.references.cache_bytes
     << ", \"prefills\": " << r.references.prefills << ", \"encode_schedule\": " << json_escape(r.references.encode_schedule)
-    << ", \"warnings\": " << warnings << "}";
+    << ", \"warnings\": " << warnings;
+  if (!r.references.snapref_bank.empty()) {
+    o << ", \"snapref\": {\"adapter\": " << json_escape(util::path_utf8(q.snapref.adapter))
+      << ", \"bank\": " << json_escape(r.references.snapref_bank) << ", \"strength\": " << q.snapref.strength
+      << ", \"fidelity\": " << q.snapref.fidelity << ", \"cache_hits\": " << r.references.cache_hits << "}";
+  }
+  o << "}";
   return o.str();
 }
 

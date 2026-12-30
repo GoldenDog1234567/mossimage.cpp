@@ -120,7 +120,7 @@ int main(void) {
   FIELD(mi_progress, fraction, 40);
   FIELD(mi_progress, eta_seconds, 48);
 
-  SIZE(mi_gen_params, 464);
+  SIZE(mi_gen_params, 496);
   FIELD(mi_gen_params, struct_size, 0);
   FIELD(mi_gen_params, prompt, 8);
   FIELD(mi_gen_params, negative_prompt, 16);
@@ -190,9 +190,13 @@ int main(void) {
   FIELD(mi_gen_params, vision_max_pixels, 424);
   FIELD(mi_gen_params, vision_weight, 432);
   FIELD(mi_gen_params, vision_in_negative, 440);
+  FIELD(mi_gen_params, _reserved7, 444); /* the 2.3.0 layout up to here is 448 bytes */
   FIELD(mi_gen_params, vision_start, 448);
-  FIELD(mi_gen_params, vision_stop, 456);
-  FIELD(mi_gen_params, _reserved7, 444);
+  FIELD(mi_gen_params, vision_stop, 456); /* the 2.3.0 layout ends here (464 bytes) */
+  FIELD(mi_gen_params, snapref_adapter, 464);
+  FIELD(mi_gen_params, snapref_mode, 472);
+  FIELD(mi_gen_params, snapref_strength, 480);
+  FIELD(mi_gen_params, snapref_fidelity, 488); /* the 2.4.0 layout ends here (496 bytes) */
 
   SIZE(mi_reference_image, 24); /* array element without struct_size: frozen */
   FIELD(mi_reference_image, image, 0);

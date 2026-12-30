@@ -98,7 +98,7 @@ TEST(CApi, VersionAndAbi) {
                                   MI_CAP_ACCEL | MI_CAP_PRELOAD | MI_CAP_RELEASE |
                                   MI_CAP_TE_HOST_PIN | MI_CAP_PROGRESS_FRACTION | MI_CAP_INSPECT | MI_CAP_COMPONENTS |
                                   MI_CAP_REFERENCE_IMAGES | MI_CAP_CHECK | MI_CAP_VISION_REFERENCES | MI_CAP_VISION_GUIDANCE |
-                                  MI_CAP_BF16_FAST);
+                                  MI_CAP_BF16_FAST | MI_CAP_SNAPREF);
   EXPECT_EQ(mi_capabilities() & MI_CAP_COMFYUI_MODELS, 0u);
   EXPECT_EQ(MI_CAP_PREVIEW | MI_CAP_COMFYUI_MODELS | MI_CAP_MODEL_FILES | MI_CAP_LORA | MI_CAP_TIERS | MI_CAP_SAMPLERS, 0x3fu);
   EXPECT_EQ(MI_CAP_IMAGE_INPUT, 0x40u);
@@ -117,6 +117,7 @@ TEST(CApi, VersionAndAbi) {
   EXPECT_EQ(MI_CAP_CHECK, 0x100000u);
   EXPECT_EQ(MI_CAP_VISION_REFERENCES, 0x200000u);
   EXPECT_EQ(MI_CAP_BF16_FAST, 0x800000u);
+  EXPECT_EQ(MI_CAP_SNAPREF, 0x2000000u);
   EXPECT_STREQ(mi_status_string(MI_OK), "MI_OK");
   EXPECT_STREQ(mi_status_string(MI_CANCELLED), "MI_CANCELLED");
   EXPECT_STREQ(mi_status_string(MI_ERR_BUSY), "MI_ERR_BUSY");
@@ -396,7 +397,7 @@ TEST(CApi, OldStructSizes) {
   for (const std::size_t bad : {kGen01 - 8, kGen01 + 8, sizeof g - 8}) {
     g.struct_size = bad;
     EXPECT_EQ(mi_gen_params_validate(&g), MI_ERR_ABI_MISMATCH) << bad;
-    EXPECT_NE(last_error().find("168, 240, 320, 376, 408, 448 or 464"), std::string::npos) << last_error();
+    EXPECT_NE(last_error().find("168, 240, 320, 376, 408, 448, 464 or 496"), std::string::npos) << last_error();
   }
 
   mi_engine_params e;
@@ -1875,6 +1876,92 @@ TEST(CApi, ReferenceImages) {
   hires_steps.hires_width = hires_steps.hires_height = 512;
   hires_steps.hires_strength = 0.5;
   EXPECT_EQ(mi_gen_params_validate(&hires_steps), MI_OK) << last_error();  // the hires pass samples
+}
+
+// SnapRef mapping, compatibility checks and the previous generation layout.
+TEST(CApi, SnapRef) {
+  mi::testing::TempDir dir("c_api_snapref");
+  const std::string adapter = mi::util::path_utf8(dir.path() / "snapref.safetensors");
+  std::ofstream(dir.path() / "snapref.safetensors") << "not read before mi_generate()";
+  const std::string projection = mi::util::path_utf8(dir.path() / "projection.safetensors");
+  std::ofstream(dir.path() / "projection.safetensors") << "not read before the text encoder loads";
+  const std::string missing = mi::util::path_utf8(dir.path() / "missing.safetensors");
+  std::vector<std::uint8_t> rgb(32 * 32 * 3, 3);
+  const std::string png = mi::util::path_utf8(dir.path() / "reference.png");
+  ASSERT_EQ(mi_write_png(png.c_str(), rgb.data(), 32, 32), MI_OK) << last_error();
+  mi_reference_image ref = {};
+  ref.image_path = png.c_str();
+  mi_gen_params p = gen_defaults();
+  EXPECT_EQ(p.snapref_strength, 1.0);
+  EXPECT_EQ(p.snapref_fidelity, 1.0);
+  p.prompt = "a detective";
+  p.reference_images = &ref;
+  p.reference_images_count = 1;
+  p.snapref_adapter = adapter.c_str();
+  p.snapref_strength = 0.6;
+  p.snapref_fidelity = 0.5;
+  ASSERT_EQ(mi_gen_params_validate(&p), MI_OK) << last_error();
+  mi::pipeline::Request q = mi::api::to_request(p);
+  EXPECT_EQ(mi::util::path_utf8(q.snapref.adapter), adapter);
+  EXPECT_EQ(q.snapref.mode, "auto");  // NULL / "" = the adapter's own bank
+  EXPECT_EQ(q.snapref.strength, 0.6f);
+  EXPECT_EQ(q.snapref.fidelity, 0.5f);
+  EXPECT_TRUE(q.snapref.enabled());
+  ASSERT_EQ(q.references.images.size(), 1u);
+  EXPECT_EQ(q.references.images.front()->channels, 4);
+  p.snapref_mode = "character";
+  EXPECT_EQ(mi::api::to_request(p).snapref.mode, "character");
+  // Strength 0 turns it off (the images are then read by nothing).
+  mi_gen_params off = p;
+  off.snapref_strength = 0.0;
+  ASSERT_EQ(mi_gen_params_validate(&off), MI_OK) << last_error();
+  EXPECT_FALSE(mi::api::to_request(off).snapref.enabled());
+
+  const auto refused = [&](const char* what, auto&& change) {
+    mi_gen_params g = p;
+    change(g);
+    EXPECT_EQ(mi_gen_params_validate(&g), MI_ERR_INVALID_ARGUMENT) << what;
+    return last_error();
+  };
+  EXPECT_NE(refused("mode", [](mi_gen_params& g) { g.snapref_mode = "sketch"; }).find("snapref_mode"), std::string::npos);
+  EXPECT_NE(refused("strength", [](mi_gen_params& g) { g.snapref_strength = -1.0; }).find("snapref_strength"),
+            std::string::npos);
+  EXPECT_NE(refused("fidelity", [](mi_gen_params& g) { g.snapref_fidelity = 1.000000001; }).find("snapref_fidelity"),
+            std::string::npos);
+  EXPECT_NE(refused("multi", [](mi_gen_params& g) { g.snapref_mode = "multi"; }).find("at least two"), std::string::npos);
+  EXPECT_NE(refused("no references", [](mi_gen_params& g) { g.reference_images_count = 0; })
+                .find("SnapRef needs at least one reference image"),
+            std::string::npos);
+  const mi_lora lora = {projection.c_str(), 0.75};
+  mi_gen_params combined = p;
+  combined.loras = &lora;
+  combined.loras_count = 1;
+  combined.lora_placement = MI_LORA_PLACEMENT_SIDE_BRANCH;
+  ASSERT_EQ(mi_gen_params_validate(&combined), MI_OK) << last_error();
+  const auto stacked = mi::api::to_request(combined);
+  ASSERT_TRUE(stacked.snapref.enabled());
+  ASSERT_EQ(stacked.loras.size(), 1u);
+  EXPECT_EQ(mi::util::path_utf8(stacked.loras.front().path), projection);
+  EXPECT_EQ(stacked.loras.front().strength, 0.75f);
+  EXPECT_EQ(stacked.lora_placement, mi::lora::Placement::kSideBranch);
+  combined.control_adapter = adapter.c_str();
+  EXPECT_EQ(mi_gen_params_validate(&combined), MI_ERR_INVALID_ARGUMENT);
+  EXPECT_NE(last_error().find("SnapRef cannot be combined with Control"), std::string::npos) << last_error();
+  EXPECT_NE(refused("SLG", [](mi_gen_params& g) { g.slg_scale = 2.0; }).find("do not work with an SLG row"),
+            std::string::npos);
+  mi_gen_params gone = p;
+  gone.snapref_adapter = missing.c_str();
+  EXPECT_EQ(mi_gen_params_validate(&gone), MI_ERR_INVALID_ARGUMENT);
+  EXPECT_NE(last_error().find("snapref_adapter"), std::string::npos) << last_error();
+  EXPECT_NE(last_error().find("file not found"), std::string::npos) << last_error();
+
+  // A caller using the immediately preceding ABI layout has no SnapRef fields.
+  mi_gen_params old;
+  std::memset(&old, 0x5a, sizeof old);
+  ASSERT_EQ(mi_gen_params_init(&old, offsetof(mi_gen_params, snapref_adapter)), MI_OK) << last_error();
+  EXPECT_EQ(reinterpret_cast<const unsigned char*>(&old)[old.struct_size], 0x5a);
+  old.prompt = "a detective";
+  EXPECT_EQ(mi_gen_params_validate(&old), MI_OK) << last_error();
 }
 
 TEST(CApi, ControlAndAccelerators) {

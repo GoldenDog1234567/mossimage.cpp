@@ -20,7 +20,7 @@ struct Rows {
   }
 };
 
-// DiT: each lane owns four of the original warp's partial dot products,
+// DiT and SnapRef: each lane owns four of the original warp's partial dot products,
 // at offsets 0, 8, 16 and 24. For long sequences reuse each K/V tile across 48 queries
 // instead of 32: three queries per group still fit in registers on Pascal.
 constexpr int kDitThreads = 128, kLanes = 8, kGroups = kDitThreads / kLanes;

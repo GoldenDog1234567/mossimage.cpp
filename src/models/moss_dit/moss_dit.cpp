@@ -1,5 +1,7 @@
 #include "models/moss_dit/moss_dit.h"
 
+#include "models/moss_dit/snapref.h"
+
 #include <algorithm>
 #include <chrono>
 #include <climits>
@@ -388,9 +390,14 @@ ComputeConfig MossDit::compute_config(const quant::QuantIndex* quant, AttentionM
   if (lora != nullptr && lora->any_active()) {
     c.quantized = true;  // the side branches run on the quantized block path
     c.lora_rank = lora->max_rank();
-    for (int b = 0; (quant != nullptr || f16) && b < kLayers; ++b) {
+    for (int b = 0; b < kLayers; ++b) {
+      const auto* up = lora->site(b, lora::Site::kUpGate);
+      if (quant == nullptr && !f16) {
+        if (up) c.lora_up_rank = std::max(c.lora_up_rank, up->rank);
+        continue;
+      }
       const std::string p = "layers." + std::to_string(b) + ".proj.";
-      const bool up = lora->site(b, lora::Site::kUpGate) != nullptr, down = lora->site(b, lora::Site::kDown) != nullptr;
+      const bool down = lora->site(b, lora::Site::kDown) != nullptr;
       const auto uses_delta = [&](const char* module) {
         const std::string mod = p + module;
         return (quant != nullptr && is_nvfp4(quant, mod)) || (f16 && is_bf16_linear(mod));
@@ -402,6 +409,7 @@ ComputeConfig MossDit::compute_config(const quant::QuantIndex* quant, AttentionM
       widen(lora::Site::kO, "o", kDim);
       widen(lora::Site::kUpGate, "ffn_up_gate", 2 * kFfnDim);
       widen(lora::Site::kDown, "ffn_down", kDim);
+      if (up && !uses_delta("ffn_up_gate")) c.lora_up_rank = std::max(c.lora_up_rank, up->rank);
       if ((up || down) && quant != nullptr && is_nvfp4(quant, p + "ffn_up_gate")) c.nvfp4_lora_ffn = true;
       if (up && f16 && is_bf16_linear(p + "ffn_up_gate")) c.nvfp4_lora_ffn = true;
     }
@@ -1185,7 +1193,8 @@ void MossDit::set_time_embedding(const TimeEmbeddingFp32* te) {
   te_buf_ = std::move(buf);
 }
 
-void MossDit::time_modulation(float timestep, const Tensor& mod, const Tensor& head, cudaStream_t stream) {
+void MossDit::time_modulation(float timestep, const Tensor& mod, const Tensor& head, cudaStream_t stream,
+                              const Tensor& role) {
   check_device(mod, DType::kBF16, "mod");
   check_device(head, DType::kBF16, "head");
   if (mod.numel() != 6 * kDim || head.numel() != 2 * kDim) fail("mod/head must hold 6*3072 / 2*3072 values");
@@ -1225,6 +1234,7 @@ void MossDit::time_modulation(float timestep, const Tensor& mod, const Tensor& h
   linear(t.hidden, t.t_in, time_in_, stream);
   kernels::silu(t.hidden, t.hidden, stream);
   linear(t.time, t.hidden, time_out_, stream);
+  if (role.data != nullptr) kernels::residual_add(t.time, role, t.time, stream);
   linear(Tensor::view(mod.data, DType::kBF16, Device::kCUDA, {1, 6 * kDim}), t.time, block_modulation_, stream);
   linear(Tensor::view(head.data, DType::kBF16, Device::kCUDA, {1, 2 * kDim}), t.time, head_modulation_, stream);
 }
@@ -1236,11 +1246,30 @@ std::int64_t nvfp4_cols(const ComputeConfig& config) {
                         config.nvfp4_ffn || config.nvfp4_lora_ffn);
 }
 
+// SnapRef draw fuses SiTU on INT8/INT4 up projections even on the op-by-op path. A plain dense projection
+// or a 2-level FP16 projection with LoRA needs both 2F and F. Prefill always needs those columns.
+std::int64_t forward_big_cols(std::int64_t hw, std::span<const std::int64_t> lengths, BlockPath path,
+                              const ComputeConfig& config, const FusedRouteSnapshot& route, bool snap) {
+  if (snap) {
+    const bool fused = config.quantized && !config.bf16_up_gate && !config.nvfp4_up_gate && !config.nvfp4_lora_ffn;
+    return fused ? kFusedBigCols : kBigCols;
+  }
+  if (config.quantized) return quant_big_cols(hw, lengths, config.bf16_up_gate, route, nvfp4_cols(config));
+  return big_cols(path, hw, lengths, route);
+}
+
+std::size_t forward_q8_bytes(std::int64_t hw, std::span<const std::int64_t> lengths, AttentionMode mode,
+                             std::int64_t ref_tokens, bool snap) {
+  // SnapRef processes CFG rows one at a time, including the unadapted negative at fidelity 1.
+  if (snap) lengths = std::span(std::max_element(lengths.begin(), lengths.end()), 1);
+  return q8_attention_workspace_bytes(hw, lengths, mode, ref_tokens);
+}
+
 // The quantized block's buffers for `total` tokens, after the activations (every caller's stack order): per-token
 // scales, the 8-bit attention workspace of q8_bytes, the LoRA t buffers (for `side_branches`), the INT4 unpack buffer
 // and the NVFP4 scales and Δ.
 QuantBlockBuffers quant_buffers(StackPlan& plan, const ComputeConfig& config, std::int64_t total, std::size_t q8_bytes,
-                                const lora::SideBranches* side_branches = nullptr) {
+                                const lora::SideBranches* side_branches = nullptr, bool snap_prefill = false) {
   QuantBlockBuffers qa;
   qa.scale = plan.tensor(DType::kF32, {total});
   qa.attn_workspace_bytes = q8_bytes;
@@ -1249,6 +1278,11 @@ QuantBlockBuffers quant_buffers(StackPlan& plan, const ComputeConfig& config, st
     qa.lora = side_branches;
     qa.lora_t = plan.tensor(DType::kBF16, {total, config.lora_rank});
     qa.lora_workspace_bytes = lora::t_workspace_bytes(total, config.lora_rank);
+    if (snap_prefill) {
+      // Once t is rounded to bf16, the same stream can reuse t32 for the natural-order up_gate B.
+      const auto b_bytes = static_cast<std::size_t>(2 * kFfnDim * config.lora_up_rank) * sizeof(std::uint16_t);
+      qa.lora_workspace_bytes = std::max(qa.lora_workspace_bytes, b_bytes);
+    }
     qa.lora_workspace = plan.bytes(qa.lora_workspace_bytes);
   }
   qa.int4_via_int8 = config.int4_via_int8;
@@ -1276,20 +1310,19 @@ std::size_t MossDit::workspace_bytes(std::int64_t height, std::int64_t width, st
 
 std::size_t MossDit::workspace_bytes(std::int64_t height, std::int64_t width, std::span<const std::int64_t> text_lengths,
                                      BlockPath path, const ComputeConfig& config, const FusedRouteSnapshot* pinned,
-                                     std::int64_t ref_tokens) {
+                                     std::int64_t ref_tokens, int snap_rank) {
   const std::int64_t total = token_offsets(height, width, text_lengths).back(), hw = height * width;
   const FusedRouteSnapshot route =
       path == BlockPath::kOpByOp ? FusedRouteSnapshot{} : (pinned != nullptr ? *pinned : fused_route_snapshot());
   StackPlan plan(nullptr);
   Activations(plan, total, total, static_cast<std::int64_t>(text_lengths.size()), true,
-              config.quantized ? quant_big_cols(hw, text_lengths, config.bf16_up_gate, route, nvfp4_cols(config))
-                               : big_cols(path, hw, text_lengths, route),
-              ref_tokens);
+              forward_big_cols(hw, text_lengths, path, config, route, snap_rank > 0), ref_tokens);
   if (config.quantized) {
-    quant_buffers(plan, config, total, q8_attention_workspace_bytes(hw, text_lengths, config.attention, ref_tokens));
+    quant_buffers(plan, config, total, forward_q8_bytes(hw, text_lengths, config.attention, ref_tokens, snap_rank > 0));
   }
   TimeScratch{plan};
-  return plan.total();
+  return plan.total() + (snap_rank > 0 ? SnapWork::bytes(hw + *std::max_element(text_lengths.begin(), text_lengths.end()),
+                                                         snap_rank, false) : 0);
 }
 
 std::size_t MossDit::reference_cache_bytes(std::int64_t ref_tokens) {
@@ -1297,16 +1330,19 @@ std::size_t MossDit::reference_cache_bytes(std::int64_t ref_tokens) {
 }
 
 std::size_t MossDit::prefill_workspace_bytes(std::int64_t ref_tokens, BlockPath path, const ComputeConfig& config,
-                                             const FusedRouteSnapshot* pinned) {
+                                             const FusedRouteSnapshot* pinned, int snap_images) {
   const FusedRouteSnapshot route =
       path == BlockPath::kOpByOp ? FusedRouteSnapshot{} : (pinned != nullptr ? *pinned : fused_route_snapshot());
   // One sequence of R tokens without text (prefill_references' allocations, in order).
   const std::int64_t none[] = {0};
   StackPlan plan(nullptr);
-  Activations(plan, ref_tokens, ref_tokens, 1, true,
-              config.quantized ? quant_big_cols(ref_tokens, none, config.bf16_up_gate, route, nvfp4_cols(config))
+  Activations(plan, ref_tokens, ref_tokens, std::max(1, snap_images), true,
+              snap_images > 0 ? kBigCols : config.quantized ? quant_big_cols(ref_tokens, none, config.bf16_up_gate, route, nvfp4_cols(config))
                                : big_cols(path, ref_tokens, none, route));
-  if (config.quantized) quant_buffers(plan, config, ref_tokens, q8_attention_workspace_bytes(ref_tokens, none, config.attention));
+  if (config.quantized) {
+    quant_buffers(plan, config, ref_tokens, snap_images > 0 ? 0 : q8_attention_workspace_bytes(ref_tokens, none, config.attention),
+                  nullptr, snap_images > 0);
+  }
   TimeScratch{plan};
   return plan.total();
 }
@@ -1335,7 +1371,8 @@ std::size_t MossDit::forward_stack_bytes(std::int64_t height, std::int64_t width
   const ComputeConfig config =
       lora_ != nullptr ? compute_config(quant_, config_.attention, int4_route_, lora_, fp16_2lvl_) : config_;
   const FusedRouteSnapshot* route = request_route_ ? &*request_route_ : nullptr;
-  return workspace_bytes(height, width, text_lengths, path_, config, route, refs_ != nullptr ? refs_->tokens() : 0) +
+  return workspace_bytes(height, width, text_lengths, path_, config, route, refs_ != nullptr ? refs_->tokens() : 0,
+                         snapref_ != nullptr ? snapref_->adapter.rank() : 0) +
          blocks_->buffer_bytes();
 }
 
@@ -1489,14 +1526,18 @@ void MossDit::forward(const Tensor& latents, float timestep, std::span<const Row
   runtime::StackScope scope(arena_);
   StackPlan plan(&arena_);
   Activations a(plan, total, total, static_cast<std::int64_t>(rows.size()), true,
-                quantized ? quant_big_cols(hw, lengths, config_.bf16_up_gate, route, nvfp4_cols(config_))
-                          : big_cols(path_, hw, lengths, route),
-                ref_tokens);
+                forward_big_cols(hw, lengths, path_, config_, route, snapref_ != nullptr), ref_tokens);
   // Quantized blocks: per-token activation scales and the 8-bit attention workspace (workspace_bytes' order).
   QuantBlockBuffers qa;
   if (quantized) {
-    qa = quant_buffers(plan, config_, total, q8_attention_workspace_bytes(hw, lengths, config_.attention, ref_tokens),
-                       lora_);
+    const auto q8_bytes = forward_q8_bytes(hw, lengths, config_.attention, ref_tokens, snapref_ != nullptr);
+    qa = quant_buffers(plan, config_, total, q8_bytes, lora_);
+  }
+  std::optional<SnapWork> snap_work;
+  if (snapref_ != nullptr) {
+    snap_work.emplace(arena_, hw + *std::max_element(lengths.begin(), lengths.end()), snapref_->adapter.rank(), false);
+    const std::int32_t cu[] = {0, static_cast<std::int32_t>(hw)};
+    write_params(snap_work->cu_q.data, cu, sizeof(cu), stream);
   }
   // Streamed blocks: device buffers after the activations; the first copies overlap the setup below.
   BlockWeights::Pass weights(*blocks_, stream, cancel_);
@@ -1514,8 +1555,8 @@ void MossDit::forward(const Tensor& latents, float timestep, std::span<const Row
           ++r0;
           continue;
         }
-        std::size_t r1 = r0;
-        while (r1 < rows.size() && !skips(r1)) ++r1;
+        std::size_t r1 = r0 + 1;
+        while (snapref_ == nullptr && r1 < rows.size() && !skips(r1)) ++r1;
         auto it = unique.find({r0, r1});
         if (it == unique.end()) {
           const auto at = static_cast<std::int64_t>(cu.size());
@@ -1619,7 +1660,11 @@ void MossDit::forward(const Tensor& latents, float timestep, std::span<const Row
   const QkvGemm qkv_gemm{&gemm_, gemm_workspace_, kernels::Gemm::kWorkspaceBytes};
   const auto run_blocks = [&](int bi, const Block& b, const std::vector<Run>& runs, cudaStream_t s) {
     for (const Run& run : runs) {
-      if (quantized) {
+      const auto row = snapref_ != nullptr ? static_cast<std::size_t>(std::lower_bound(off.begin(), off.end(), run.t0) - off.begin()) : 0;
+      if (snapref_ != nullptr && (!rows[row].negative || snapref_->fidelity < 1.0f)) {
+        run_snapref_block(b, fused, run, qa, qkv_gemm, snapref_->draw[bi], *snap_work, snapref_->adapter.scale(),
+                          snapref_, bi, hw, rows[row].negative, config_.attention, s);
+      } else if (quantized) {
         run_block_quant(b, qa, run, qkv_gemm, route, config_.attention, s, bi);
       } else if (path_ == BlockPath::kOpByOp) {
         run_block(bi, b, a, run, s);
@@ -1634,7 +1679,7 @@ void MossDit::forward(const Tensor& latents, float timestep, std::span<const Row
   const bool capturable = !(config_.attention != AttentionMode::kExact && varlen_debug_checks());
   // A forward with references runs eagerly (its slot copies are outside the captured blocks).
   if (path_ == BlockPath::kFusedGraphs && !graphs_paused_ && !blocks_->residency().streamed() && stream != nullptr &&
-      capturable && ref_tokens == 0) {
+      capturable && ref_tokens == 0 && snapref_ == nullptr) {
     key.height = height;
     key.width = width;
     key.text_lengths = lengths;
@@ -1719,7 +1764,8 @@ void MossDit::forward(const Tensor& latents, float timestep, std::span<const Row
   }
 }
 
-void MossDit::prefill_references(std::span<const Tensor> latents, const RefKv& out, cudaStream_t stream) {
+void MossDit::prefill_references(std::span<const Tensor> latents, const RefKv& out, cudaStream_t stream,
+                                 const SnapAdapter* snap) {
   if (latents.empty()) fail("prefill_references needs at least one reference latent");
   std::int64_t total = 0;
   for (const Tensor& l : latents) {
@@ -1745,30 +1791,56 @@ void MossDit::prefill_references(std::span<const Tensor> latents, const RefKv& o
   const std::int64_t none[] = {0};
   runtime::StackScope scope(arena_);
   StackPlan plan(&arena_);
-  Activations a(plan, total, total, 1, true,
-                quantized ? quant_big_cols(total, none, config_.bf16_up_gate, route, nvfp4_cols(config_))
+  Activations a(plan, total, total, snap != nullptr ? static_cast<std::int64_t>(latents.size()) : 1, true,
+                snap != nullptr ? kBigCols : quantized ? quant_big_cols(total, none, config_.bf16_up_gate, route, nvfp4_cols(config_))
                           : big_cols(path_, total, none, route));
   QuantBlockBuffers qa;
-  if (quantized) qa = quant_buffers(plan, config_, total, q8_attention_workspace_bytes(total, none, config_.attention), lora_);
+  if (quantized) {
+    // SnapRef prefill always runs exact attention, independently of the draw mode.
+    qa = quant_buffers(plan, config_, total, snap != nullptr ? 0 : q8_attention_workspace_bytes(total, none, config_.attention),
+                       lora_, snap != nullptr);
+  }
+  std::optional<SnapWork> snap_work;
+  void* snap_read = nullptr;
+  void* snap_staging = nullptr;
+  Tensor role;
+  if (snap != nullptr) {
+    snap_work.emplace(arena_, total, snap->rank(), true);
+    snap_read = arena_.alloc_stack(snap->read_bytes());
+    snap_staging = arena_.alloc_stack(runtime::align_up(snap->staging_bytes()));
+    role = snap->upload_role(arena_, stream);
+  }
   BlockWeights::Pass weights(*blocks_, stream, cancel_);
 
-  const std::int32_t cu[] = {0, static_cast<std::int32_t>(total)};
-  write_params(a.cu_seqlens.data, cu, sizeof(cu), stream);
+  std::vector<std::int32_t> cu{0};
+  int max_seqlen = static_cast<int>(total);
+  if (snap != nullptr) {
+    // Independent sequences share one layer pass and one upload of each read projection.
+    max_seqlen = 0;
+    for (const Tensor& l : latents) {
+      const auto n = static_cast<std::int32_t>(l.dim(1) * l.dim(2));
+      cu.push_back(cu.back() + n);
+      max_seqlen = std::max(max_seqlen, n);
+    }
+  } else {
+    cu.push_back(static_cast<std::int32_t>(total));
+  }
+  write_params(a.cu_seqlens.data, cu.data(), cu.size() * sizeof(cu[0]), stream);
   Run run;
   run.t0 = 0;
   run.t1 = total;
-  run.cu_seqlens = a.cu_seqlens.slice0(0, 2);
-  run.max_seqlen = static_cast<int>(total);
+  run.cu_seqlens = a.cu_seqlens.slice0(0, static_cast<std::int64_t>(cu.size()));
+  run.max_seqlen = max_seqlen;
 
   // The t = 0 modulation (ComfyUI preprocess_refs: timestep_embedding(zeros)), each reference's RoPE table and video
   // embedding (an input extension's channels zero: [latents | 0] through its embedder).
-  time_modulation(0.0f, a.mod, a.head, stream);
+  time_modulation(0.0f, a.mod, a.head, stream, role);
   std::int64_t at = 0;
   for (std::size_t i = 0; i < latents.size(); ++i) {
     const Tensor& l = latents[i];
     const std::int64_t n = l.dim(1) * l.dim(2);
     kernels::moss_rope_table_reference(a.rope.slice0(at, at + n), static_cast<int>(l.dim(1)), static_cast<int>(l.dim(2)),
-                                       static_cast<int>(i), stream);
+                                       static_cast<int>(i) * (snap != nullptr ? snap->rope_step() : 1), stream);
     if (input_ext_ == nullptr) {
       embed_video(gemm_, gemm_workspace_, kernels::Gemm::kWorkspaceBytes, l, nullptr, a.big.data, video_embedder_.w,
                   video_embedder_.bias, a.x.slice0(at, at + n), stream);
@@ -1803,7 +1875,11 @@ void MossDit::prefill_references(std::span<const Tensor> latents, const RefKv& o
     tap.kv_tap = static_cast<std::uint16_t*>(out.kv.data) +
                  static_cast<std::size_t>(bi) * static_cast<std::size_t>(total) * 2 * kDim;
     tap.tap_only = bi == kLayers - 1;  // the last block's keys and values are all the cache needs of it
-    if (quantized) {
+    if (snap != nullptr) {
+      const auto layer = snap->upload(bi, true, snap_read, snap_staging, stream);
+      run_snapref_block(b, fused, tap, qa, qkv_gemm, layer, *snap_work, snap->scale(), nullptr, bi, 0, false,
+                        AttentionMode::kExact, stream);
+    } else if (quantized) {
       run_block_quant(b, qa, tap, qkv_gemm, route, config_.attention, stream, bi);
     } else if (path_ == BlockPath::kOpByOp) {
       run_block(bi, b, a, tap, stream);

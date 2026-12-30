@@ -266,6 +266,7 @@ SideBranches::SideBranches(const LoraStack& stack, LayoutOnly) : stack_(&stack),
     max_rank_ = std::max(max_rank_, sp.rank);
     Entry& en = entries_[e];
     en.present = true;
+    en.branch.rank = sp.rank;
     // The columns the constructor records (the shared groups, then each slice's own runs), and upload_coefs' verdict.
     for (std::size_t g = 0; g < sp.shared_first.size(); ++g) {
       en.columns.push_back({sp.shared_first[g], sp.shared_offset[g], stack.adapters()[sp.shared_first[g]].rank});
@@ -383,6 +384,20 @@ kernels::lora::LoraSlices lora_slices(const SiteBranch& site, const Tensor& t) {
   return l;
 }
 
+Tensor natural_up_gate_b(const Tensor& b, void* scratch, std::size_t scratch_bytes, cudaStream_t stream) {
+  if (b.rank != 2 || b.dtype != DType::kBF16 || !b.is_contiguous() || b.dim(0) % 8 != 0 || scratch_bytes < b.nbytes()) {
+    fail("natural_up_gate_b: invalid up_gate factor or insufficient scratch");
+  }
+  // GEMM column 8j + 4h + i (h: 0 hidden, 1 gate; i < 4) is weight row h * F + 4j + i (up_gate_gemm_row).
+  const auto group = 4 * static_cast<std::size_t>(b.dim(1)) * sizeof(std::uint16_t);
+  for (int h = 0; h < 2; ++h) {
+    MI_CUDA_CHECK(cudaMemcpy2DAsync(static_cast<std::byte*>(scratch) + h * (b.nbytes() / 2), group,
+                                    static_cast<const std::byte*>(b.data) + h * group, 2 * group, group,
+                                    static_cast<std::size_t>(b.dim(0) / 8), cudaMemcpyDeviceToDevice, stream));
+  }
+  return Tensor::view(scratch, DType::kBF16, Device::kCUDA, {b.dim(0), b.dim(1)});
+}
+
 std::size_t delta_scratch_bytes(std::int64_t m, std::int64_t rank, std::int64_t n) {
   if (m < 0 || rank < 0 || n < 0) fail("delta_scratch_bytes: negative size");
   return align_up(static_cast<std::size_t>(m) * static_cast<std::size_t>(rank) * 2) +
@@ -416,7 +431,7 @@ void compute_delta(const SiteBranch& site, const Tensor& t, const Tensor& delta,
     }
   };
   auto* const tcat = static_cast<std::byte*>(scratch);
-  auto* const bnat = tcat + align_up(static_cast<std::size_t>(m) * static_cast<std::size_t>(r) * kE);
+  const auto tcat_bytes = align_up(static_cast<std::size_t>(m) * static_cast<std::size_t>(r) * kE);
   const auto* const tp = static_cast<const std::byte*>(t.data);
   const std::size_t tpitch = static_cast<std::size_t>(t.stride[0]) * kE;
   std::int64_t covered = 0;
@@ -437,15 +452,8 @@ void compute_delta(const SiteBranch& site, const Tensor& t, const Tensor& delta,
     }
     Tensor b = s.b;
     if (natural_order) {
-      // GEMM column 8j + 4h + i (h: 0 hidden, 1 gate; i < 4) is weight row h * F + 4j + i (up_gate_gemm_row).
       if (s.row0 != 0 || s.rows != n || n % 8 != 0) fail("compute_delta: natural_order needs one slice over all columns");
-      const std::size_t group = 4 * static_cast<std::size_t>(c) * kE, half = static_cast<std::size_t>(n / 2) * c * kE;
-      const auto* const bp = static_cast<const std::byte*>(s.b.data);
-      for (int h = 0; h < 2; ++h) {
-        MI_CUDA_CHECK(cudaMemcpy2DAsync(bnat + h * half, group, bp + h * group, 2 * group, group,
-                                        static_cast<std::size_t>(n / 8), cudaMemcpyDeviceToDevice, stream));
-      }
-      b = Tensor::view(bnat, DType::kBF16, Device::kCUDA, {n, c});
+      b = natural_up_gate_b(s.b, tcat + tcat_bytes, scratch_bytes - tcat_bytes, stream);
     }
     Tensor o = Tensor::view(out + s.row0 * kE, DType::kBF16, Device::kCUDA, {m, s.rows});
     o.stride[0] = delta.stride[0];

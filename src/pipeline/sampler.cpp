@@ -113,7 +113,7 @@ int denoise(moss_dit::MossDit& dit, runtime::DeviceArena& arena, const Tensor& c
     rows[n] = {wv == 0.0 ? plain_text : cond_text, {}};
     outs[n++] = v_cond;
     if (cfg) {
-      rows[n] = {uncond_text, skip ? guidance.uncond_skip : moss_dit::SkipSet{}};
+      rows[n] = {uncond_text, skip ? guidance.uncond_skip : moss_dit::SkipSet{}, 0, true};
       outs[n++] = v_uncond;
     }
     const bool slg = slg_enabled && skip && cfg == do_cfg;

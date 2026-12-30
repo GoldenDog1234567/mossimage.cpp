@@ -57,6 +57,8 @@ constexpr const char* kUsage =
     "                           [--control <file> [--control-scale S] [--control-image <kind>=<png|jpg>\n"
     "                            [--control-strength X] [--control-start X] [--control-end X]]...]\n"
     "                           [--reference <png|jpg>]... [--reference-max-edge N]\n"
+    "                           [--snapref <file> [--snapref-mode auto|character|style|multi]\n"
+    "                            [--snapref-strength X] [--snapref-fidelity X]]\n"
     "                           [--lora-placement default|merge|side_branch]\n"
     "`moss-infer check` takes the same options (-o optional): it checks them and plans the request as generate would,\n"
     "without loading weights or writing anything, and prints the verdict as JSON (exit 0 accepted, 1 refused).\n"
@@ -115,6 +117,8 @@ constexpr const char* kUsage =
     "of 16; the adapter was trained at 256), each side rounded to 16, never upscaled, and VAE-encoded once; every\n"
     "row then attends to the reference tokens (at most 16384 in all). Not with --slg-scale > 0; --skip-layers (the\n"
     "edit workflow's 22) skips only the rows, not the references.\n"
+    "--snapref loads a SnapRef Moss TA adapter. It reads the --reference images using independent attention.\n"
+    "Strength 0 disables it; fidelity 1 (default) applies it only to the positive CFG row.\n"
     "--lora-placement sets where low-rank adapters on the DiT blocks go: side_branch (fast loads, instant strength\n"
     "changes, a per-step cost: ~5 % on bf16, ~12 % on INT8 for the edit adapter), merge (merged at load: no per-step\n"
     "cost; bf16 and INT8 ConvRot256 on GPU when scratch fits; INT8 requantized; refused on INT4 / NVFP4) or default\n"
@@ -491,6 +495,10 @@ int generate_or_check(const std::vector<std::string>& args, bool check) {
       else if (f == "--quiet") quiet = true;
       else if (f == "--reference") reference_images.push_back(path_arg(v, f));
       else if (f == "--reference-max-edge") req.references.max_edge = to_int32(f, v);
+      else if (f == "--snapref") req.snapref.adapter = path_arg(v, f);
+      else if (f == "--snapref-mode") req.snapref.mode = v;
+      else if (f == "--snapref-strength") req.snapref.strength = static_cast<float>(to_double(f, v));
+      else if (f == "--snapref-fidelity") req.snapref.fidelity = static_cast<float>(to_double(f, v));
       else if (f == "--lora-placement") req.lora_placement = lora::parse_placement(v);
       else throw std::invalid_argument("unknown flag " + f);
     }
@@ -567,7 +575,7 @@ int generate_or_check(const std::vector<std::string>& args, bool check) {
       req.control.images[i].image = std::make_shared<const pipeline::Image>(pipeline::load_image(control_images[i], 3));
     }
     for (const fs::path& p : reference_images) {
-      req.references.images.push_back(std::make_shared<const pipeline::Image>(pipeline::load_image(p, 3)));
+      req.references.images.push_back(std::make_shared<const pipeline::Image>(pipeline::load_image(p, req.snapref.enabled() ? 4 : 3)));
     }
   } catch (const std::invalid_argument& e) {
     if (check) return check_refused(e.what(), quiet);  // the request's own refusals: the verdict, not a usage error
@@ -636,6 +644,10 @@ int generate_or_check(const std::vector<std::string>& args, bool check) {
                    r.references.count, static_cast<long long>(r.references.tokens),
                    static_cast<double>(r.references.cache_bytes) / (1 << 20), r.timings.reference_encode_s,
                    r.timings.reference_prefill_s, r.references.prefills, r.references.prefills == 1 ? "" : "es");
+      if (!r.references.snapref_bank.empty()) {
+        std::fprintf(stderr, "SnapRef %s: %.2f s setup, %d K/V cache hit(s)\n", r.references.snapref_bank.c_str(),
+                     r.timings.snapref_setup_s, r.references.cache_hits);
+      }
     }
     if (!r.control.adapter.empty() && !quiet) {
       std::fprintf(stderr, "control: %s (%d LoRA adapters: %d side branch, %d merged), %d image(s) encoded\n",
