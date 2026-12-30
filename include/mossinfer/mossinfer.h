@@ -455,10 +455,11 @@ typedef struct mi_image {
  *                weights untouched), except an edit adapter's (moss-edit-lora) on bf16 modules: merged, as MERGE (for
  *                INT8 with no per-step cost: a DiT file with the adapter baked in, quantize --lora)
  *   MERGE        every low-rank block adapter merged: no per-step cost (about 5 % faster per step than the side
- *                branch on bf16 for the edit adapter), a slower load (bf16: merged on the GPU, about a second
- *                for a rank-64 adapter on every block linear; INT8: requantized on the host, tens of seconds, one
- *                MI_MESSAGE_LORA_WARNING per file, refused with lora_strict; an INT4 / NVFP4 module is MI_ERR_MODEL)
+ *                branch on bf16 for the edit adapter), a slower load (bf16 and INT8 ConvRot256: GPU merge when
+ *                scratch fits, otherwise host; INT8: requantization error, one MI_MESSAGE_LORA_WARNING per file,
+ *                refused with lora_strict; an INT4 / NVFP4 module is MI_ERR_MODEL)
  *   SIDE_BRANCH  every low-rank block adapter on the side branch
+ * Pre-Ampere GPUs always use MERGE for runtime LoRAs.
  * Merging costs nothing per step but a load-time merge; an edit adapter's merged blocks keep no pristine copy, so its
  * strength or placement changes reload the DiT. Merged blocks that stream need a pinned host copy: when the host
  * budget cannot hold it the plan fails (MI_ERR_OUT_OF_MEMORY) and names the alternatives. */

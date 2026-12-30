@@ -483,6 +483,12 @@ MossDit::MergeStaging::MergeStaging(const MergeTarget& t, bool download) : targe
 MossDit::MergeStaging::MergeStaging(const MergeTarget* t, const MergeStaging& copy)
     : target(t), hw_(copy.hw_), hb_(copy.hb_), hs_(copy.hs_) {}
 
+void MossDit::MergeStaging::keep_pristine(lora::PristineWeights& pristine, const std::string& module) const {
+  const auto n = target->w.dim(0), k = target->w.dim(1);
+  if (target->group == 0) pristine.keep_bf16(module, w<std::uint16_t>(), n, k, bias());
+  else pristine.keep_int8(module, w<std::int8_t>(), scale(), n, k, target->group);
+}
+
 void MossDit::MergeStaging::store() const {
   if (target == nullptr) throw std::logic_error("mi::moss_dit: a detached merge staging has no target");
   bool device = false;
@@ -529,17 +535,32 @@ void refresh_fp16(const Tensor& w) {
 void MossDit::set_host_merges_for_tests(bool host) { g_host_merges.store(host); }
 
 bool MossDit::merge_on_device(const lora::LoraStack& stack, const std::string& module, const MergeTarget& t) {
-  if (g_host_merges.load() || t.group != 0 || t.w.dtype != DType::kBF16 || !lora::device_mergeable(stack, module)) return false;
+  if (g_host_merges.load() || !lora::device_mergeable(stack, module)) return false;
   const bool host = t.w.device != Device::kCUDA;
+  const bool int8 = t.group == 256 && t.w.dtype == DType::kI8;
+  if (!int8 && (t.group != 0 || t.w.dtype != DType::kBF16)) return false;
+  const auto format = int8 ? lora::MergeFormat::kInt8ConvRot256 : lora::MergeFormat::kBf16;
+  const auto needed = lora::device_merge_min_scratch(stack, module, host, format);
   runtime::StackScope scope(arena_);
-  const std::size_t avail = arena_.available() / runtime::kArenaAlign * runtime::kArenaAlign;
-  if (avail < lora::device_merge_min_scratch(stack, module, host)) return false;
-  const std::size_t bytes = std::min(avail, lora::device_merge_full_scratch(stack, module, host));
-  void* const scratch = arena_.alloc_stack(bytes);
+  // The GEMM workspace is idle between forwards and after the load streams drain. Chunk INT8 merges through it
+  // rather than allocating a full fp32 linear. Larger adapter stacks can borrow the arena's free stack.
+  void* scratch = gemm_workspace_;
+  std::size_t bytes = kernels::Gemm::kWorkspaceBytes;
+  if (!int8 || needed > bytes) {
+    const std::size_t avail = arena_.available() / runtime::kArenaAlign * runtime::kArenaAlign;
+    if (avail < needed) return false;
+    bytes = std::min(avail, lora::device_merge_full_scratch(stack, module, host, format));
+    scratch = arena_.alloc_stack(bytes);
+  }
   // The legacy stream, synchronized by the call: the target's upload (the load's ring) has completed, and every engine
   // stream sees the merged bits afterwards.
-  lora::merge_bf16_device(stack, module, static_cast<std::uint16_t*>(t.w.data), t.w.dim(0), t.w.dim(1), host, scratch,
-                          bytes, nullptr);
+  if (int8) {
+    lora::merge_int8_convrot256_device(stack, module, static_cast<std::int8_t*>(t.w.data), static_cast<float*>(t.scale.data),
+                                      t.w.dim(0), t.w.dim(1), host, scratch, bytes, nullptr);
+  } else {
+    lora::merge_bf16_device(stack, module, static_cast<std::uint16_t*>(t.w.data), t.w.dim(0), t.w.dim(1), host, scratch,
+                            bytes, nullptr);
+  }
   return true;
 }
 
@@ -613,11 +634,7 @@ bool MossDit::rebase_merges(const lora::LoraStack* stack, const std::string& mem
       if (!pristine_) pristine_ = std::make_unique<lora::PristineWeights>();
       if (pristine_->has(module)) continue;
       const MergeStaging loaded(t, true);  // never merged: the loaded bits
-      if (t.group == 0) {
-        pristine_->keep_bf16(module, loaded.w<std::uint16_t>(), t.w.dim(0), t.w.dim(1), loaded.bias());
-      } else {
-        pristine_->keep_int8(module, loaded.w<std::int8_t>(), loaded.scale(), t.w.dim(0), t.w.dim(1), t.group);
-      }
+      loaded.keep_pristine(*pristine_, module);
       new_copies.push_back(module);
     }
     for (const auto& [module, t] : all) {
@@ -627,6 +644,17 @@ bool MossDit::rebase_merges(const lora::LoraStack* stack, const std::string& mem
         continue;
       }
       staged.emplace_back(t, false);
+      if (wanted && t.group == 256 && lora::device_mergeable(s, module)) {
+        // Keep the switch transactional: merge into the staged copy, not the live target.
+        auto* q = staged.back().w<std::int8_t>();
+        float* scale = staged.back().scale();
+        pristine_->restore_int8(module, q, scale);
+        MergeTarget host = t;
+        host.w.device = host.scale.device = Device::kCPU;
+        host.w.data = q;
+        host.scale.data = scale;
+        if (merge_on_device(s, module, host)) continue;
+      }
       remerge_into(*pristine_, s, module, t, staged.back());
     }
   } catch (...) {
@@ -701,9 +729,10 @@ void MossDit::remerge_lora(const lora::LoraStack& stack) {
   // Module by module (a failure leaves earlier modules re-merged: the caller discards the model then).
   for (const auto& [module, t] : merge_targets_) {
     MergeStaging staging(t, false);
-    if (t.group == 0 && lora::device_mergeable(stack, module)) {
+    if ((t.group == 0 || t.group == 256) && lora::device_mergeable(stack, module)) {
       // The pristine bits back into the target, then the merge on the GPU.
-      pristine_->restore_bf16(module, staging.w<std::uint16_t>(), staging.bias());
+      if (t.group == 0) pristine_->restore_bf16(module, staging.w<std::uint16_t>(), staging.bias());
+      else pristine_->restore_int8(module, staging.w<std::int8_t>(), staging.scale());
       staging.store();
       if (merge_on_device(stack, module, t)) {
         refresh_fp16(t.w);
@@ -802,18 +831,12 @@ MossDit::MossDit(const weights::ModelIndex& index, const quant::QuantIndex* quan
     if (!pristine_) pristine_ = std::make_unique<lora::PristineWeights>();
     const bool keep = !pristine_->has(module);
     MergeStaging staging(t, keep);
-    if (keep) {
-      if (t.group == 0) {
-        pristine_->keep_bf16(module, staging.w<std::uint16_t>(), t.w.dim(0), t.w.dim(1), staging.bias());
-      } else {
-        pristine_->keep_int8(module, staging.w<std::int8_t>(), staging.scale(), t.w.dim(0), t.w.dim(1), t.group);
-      }
-    }
+    if (keep) staging.keep_pristine(*pristine_, module);
     remerge_into(*pristine_, *merges, module, t, staging);
     staging.store();
   };
-  // bf16 low-rank merges run on the GPU once every group is loaded (merge_on_device: the same bits, without the host
-  // round trip and without stalling the load's pipeline per group); the others as each group arrives.
+  // Defer low-rank merges until the load streams are idle. This keeps the upload pipeline running and makes the
+  // GEMM workspace available for ConvRot256. Other adapters merge on the host as each group arrives.
   std::vector<std::pair<std::string, MergeTarget>> device_merges;
   const auto merge = [&](const TensorMap& m) {
     if (merges == nullptr) return;
@@ -821,7 +844,7 @@ MossDit::MossDit(const weights::ModelIndex& index, const quant::QuantIndex* quan
     for (const std::string& module : merges->merge_modules()) {
       const MergeTarget t = merge_target(m, module);
       if (t.w.data == nullptr) continue;
-      if (t.group == 0 && lora::device_mergeable(*merges, module)) {
+      if ((t.group == 0 || t.group == 256) && lora::device_mergeable(*merges, module)) {
         device_merges.emplace_back(module, t);
         continue;
       }
@@ -1016,7 +1039,7 @@ MossDit::MossDit(const weights::ModelIndex& index, const quant::QuantIndex* quan
       if (!pristine_) pristine_ = std::make_unique<lora::PristineWeights>();
       if (!pristine_->has(module)) {
         const MergeStaging loaded(t, true);
-        pristine_->keep_bf16(module, loaded.w<std::uint16_t>(), t.w.dim(0), t.w.dim(1), loaded.bias());
+        loaded.keep_pristine(*pristine_, module);
       }
     } else {
       no_pristine_ = true;
