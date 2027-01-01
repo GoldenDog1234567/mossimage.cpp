@@ -27,6 +27,7 @@ MAX_LORAS = 64
 MAX_SEED = (1 << 53) - 1
 MAX_FLOAT = 3.4028234663852886e38
 DP4A_DEVICES = {"6.1", "6.2"}
+DP4A_MODES = {"q8_dp4a", "q8_dp4a_guarded"}
 
 
 class InputError(ValueError):
@@ -68,9 +69,9 @@ def menu_values(hello):
         devices = hello["probe"].get("devices", [])
         archs = {d.get("compute_capability") for d in devices if d["supported"]}
         if not archs.intersection(DP4A_DEVICES):
-            values["attention"] = [a for a in values["attention"] if a != "q8_dp4a"]
+            values["attention"] = [a for a in values["attention"] if a not in DP4A_MODES]
         if archs and archs <= DP4A_DEVICES | {"6.0"}:
-            values["attention"] = [a for a in values["attention"] if a in ("default", "exact", "q8_dp4a")]
+            values["attention"] = [a for a in values["attention"] if a in ("default", "exact") or a in DP4A_MODES]
     return values
 
 
@@ -103,13 +104,15 @@ def parse_form(form, reference_count, assets, hello):
         return assets[field][name]
 
     load = {"model": asset("model", required=True)}
+    if form.get("attention") in DP4A_MODES and form["attention"] not in hello["values"].get("attention", ()):
+        raise InputError("attention", "当前 moss-server 不支持所选的 Pascal INT8 模式，请更新引擎或选择 exact。")
     for field in LOAD_CHOICES:
         if field in values:
             load[field] = choice(field, LOAD_CHOICES[field][1])
     if form.get("device", "") != "":
         devices = [str(d["index"]) for d in hello["probe"].get("devices", []) if d["supported"]]
         load["device"] = int(choice("device", "", options=devices))
-    if load.get("attention") == "q8_dp4a":
+    if load.get("attention") in DP4A_MODES:
         if load.get("tier") not in ("high", "turbo"):
             raise InputError("attention", "Pascal INT8 需要 high 或 turbo 档。使用 reference 档时请选择 exact。")
         if not any(d["index"] == load.get("device", 0) and d["supported"] and d.get("compute_capability") in DP4A_DEVICES

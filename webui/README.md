@@ -69,6 +69,15 @@ python -B -m webui --server /path/to/moss-server --data-dir "$HOME/moss-webui/da
 4. 可选的提前结束 CFG、First-Block Cache 和 [Pascal INT8 注意力](../docs/sm60.md#pascal-int8-attention) 会改变计算结果。在「高级采样、缓存和预览」勾选 First-Block Cache 后，可设置**完整重跑间隔（步）**（需要支持 `step_cache_full_interval` 的 `moss-server`）。默认 `0` 仅按阈值判断；`1` 每步完整计算；例如填 `3`，第 1、4、7… 步强制跑完所有 DiT 块并刷新缓存，其余步仍按阈值判断。详见[加速器说明](../docs/c-api.md#accelerators)。
 5. 浏览器保存草稿，图片保存在服务端 `input/` 和 `output/`。在「图片历史」中查看、放大、用作参考图或收藏到 `favo/`。「PNG 信息」可以读取生成参数并填回提示词。默认成图包含提示词和参数，可在生成前关闭写入。重启会清空当前队列，保留图片与磁盘缓存。
 
+### Pascal 注意力
+
+在「模型组件和设备 → 注意力」中，Pascal 默认使用 `exact`。计算能力 6.1 或 6.2 的显卡在 `high`、`turbo` 档可选服务器支持的模式：
+
+- **Pascal INT8 · 全程**（`q8_dp4a`）：每次去噪都用 DP4A 注意力。
+- **Pascal INT8 · 精度优先**（`q8_dp4a_guarded`）：高噪声和参考图预填用 `exact`，低噪声时才用 DP4A，切换时刷新 First-Block Cache。通常比全程 INT8 慢，部分调度可能全程使用 `exact`。
+
+两种模式都可能改变画面。要复现默认结果，请选 `exact`。旧版服务器未提供的选项不会出现在菜单里。
+
 ## 查看缓存与卸载
 
 打开 **模型缓存**（`/#model-cache`）查看当前引擎保留的各组件内存、显存、合计和 GPU，DiT 还显示驻留块数和其余块的读取来源。顶栏是下一次提交的选择，单独修改菜单不会加载权重。这里统计实际保留的权重与副本，包括辅助权重和投影；不包括临时工作区、流式缓冲、提示词与参考图缓存、CUDA 上下文和系统占用。

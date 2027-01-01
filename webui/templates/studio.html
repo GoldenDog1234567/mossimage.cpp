@@ -1,15 +1,18 @@
 {% macro select_field(name, label, options, default='', blank='', labels={}) %}
-  {% set pascal = name == 'attention' and 'q8_dp4a' in options %}
+  {% set pascal = name == 'attention' and ('q8_dp4a' in options or 'q8_dp4a_guarded' in options) %}
+  {% if pascal %}
+    {% set labels = {'q8_dp4a': 'Pascal INT8 · 全程', 'q8_dp4a_guarded': 'Pascal INT8 · 精度优先'} %}
+  {% endif %}
   <div class="field">
     <label for="{{ name }}">{{ label }}</label>
     <select id="{{ name }}" name="{{ name }}"{% if pascal %} aria-describedby="attention-hint"{% endif %}>
       {% if blank %}<option value="">{{ blank }}</option>{% endif %}
       {% for option in options %}
-        <option value="{{ option }}"{% if option == default %} selected{% endif %}>{{ 'Pascal INT8（q8_dp4a）' if pascal and option == 'q8_dp4a' else labels.get(option, option) }}</option>
+        <option value="{{ option }}"{% if option == default %} selected{% endif %}>{{ labels.get(option, option) }}</option>
       {% endfor %}
     </select>
     {% if pascal %}
-      <p id="attention-hint" class="hint">Pascal 显卡默认使用 exact。high 或 turbo 档可选 Pascal INT8 加速，画面可能变化。</p>
+      <p id="attention-hint" class="hint">Pascal 默认使用 exact。high 或 turbo 档可选 INT8，画面可能变化。{% if 'q8_dp4a_guarded' in options %}精度优先仅在低噪声时使用 INT8，通常比全程 INT8 慢。{% endif %}</p>
     {% endif %}
   </div>
 {% endmacro %}
