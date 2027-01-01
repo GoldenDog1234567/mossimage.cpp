@@ -98,7 +98,8 @@ TEST(CApi, VersionAndAbi) {
                                   MI_CAP_ACCEL | MI_CAP_PRELOAD | MI_CAP_RELEASE |
                                   MI_CAP_TE_HOST_PIN | MI_CAP_PROGRESS_FRACTION | MI_CAP_INSPECT | MI_CAP_COMPONENTS |
                                   MI_CAP_REFERENCE_IMAGES | MI_CAP_CHECK | MI_CAP_VISION_REFERENCES | MI_CAP_VISION_GUIDANCE |
-                                  MI_CAP_BF16_FAST | MI_CAP_MINI_ENCODER | MI_CAP_SNAPREF | MI_CAP_SNAPREF_MIX);
+                                  MI_CAP_BF16_FAST | MI_CAP_MINI_ENCODER | MI_CAP_SNAPREF | MI_CAP_SNAPREF_MIX |
+                                  MI_CAP_MODEL_CACHE);
   EXPECT_EQ(mi_capabilities() & MI_CAP_COMFYUI_MODELS, 0u);
   EXPECT_EQ(MI_CAP_PREVIEW | MI_CAP_COMFYUI_MODELS | MI_CAP_MODEL_FILES | MI_CAP_LORA | MI_CAP_TIERS | MI_CAP_SAMPLERS, 0x3fu);
   EXPECT_EQ(MI_CAP_IMAGE_INPUT, 0x40u);
@@ -120,6 +121,7 @@ TEST(CApi, VersionAndAbi) {
   EXPECT_EQ(MI_CAP_MINI_ENCODER, 0x1000000u);
   EXPECT_EQ(MI_CAP_SNAPREF, 0x2000000u);
   EXPECT_EQ(MI_CAP_SNAPREF_MIX, 0x4000000u);
+  EXPECT_EQ(MI_CAP_MODEL_CACHE, 0x8000000u);
   EXPECT_STREQ(mi_status_string(MI_OK), "MI_OK");
   EXPECT_STREQ(mi_status_string(MI_CANCELLED), "MI_CANCELLED");
   EXPECT_STREQ(mi_status_string(MI_ERR_BUSY), "MI_ERR_BUSY");
@@ -2783,6 +2785,9 @@ TEST(CApi, PreloadAndReleaseWithoutAnEngine) {
   mi_release_info info{};
   info.struct_size = sizeof info;
   EXPECT_EQ(mi_engine_release(nullptr, 0, &info), MI_ERR_INVALID_ARGUMENT);
+  const char* snapshot = "old";
+  EXPECT_EQ(mi_engine_model_cache_json(nullptr, &snapshot), MI_ERR_INVALID_ARGUMENT);
+  EXPECT_EQ(snapshot, nullptr);
 }
 
 // The release report in C terms: every field, and the note cut at 511 bytes without splitting a UTF-8 sequence.

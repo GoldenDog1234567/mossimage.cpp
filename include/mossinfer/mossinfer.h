@@ -176,6 +176,8 @@ MOSSINFER_API const char* mi_last_error_message(void);
 #define MI_CAP_SNAPREF 0x2000000u
 /* SnapRef Moss 4.1: character_style and mix with independent branch strengths (536-byte mi_gen_params). */
 #define MI_CAP_SNAPREF_MIX 0x4000000u
+/* mi_engine_model_cache_json(): model weights currently retained in host and device memory. */
+#define MI_CAP_MODEL_CACHE 0x8000000u
 
 /* Bit set of MI_CAP_* features this build implements. */
 MOSSINFER_API uint32_t mi_capabilities(void);
@@ -815,6 +817,12 @@ typedef struct mi_release_info {
  * generation, a preload or another release runs (all three before anything is freed), and MI_ERR_CUDA when the device
  * fails (free the engine then). */
 MOSSINFER_API mi_status mi_engine_release(mi_engine* engine, int32_t keep_host_copy, mi_release_info* out);
+
+/* Snapshot of retained model weights (MI_CAP_MODEL_CACHE). JSON array with kind, path, host_bytes and vram_bytes
+ * per component. No GPU work or file access. May be called from a synchronous progress callback; MI_ERR_BUSY if
+ * another thread owns the engine. *out_json is NULL on failure; on success copy before the next call to this
+ * function on the same thread or thread exit. Do not free it. */
+MOSSINFER_API mi_status mi_engine_model_cache_json(mi_engine* engine, const char** out_json);
 
 /* ------------------------------------------------------------------------------------------------ results */
 

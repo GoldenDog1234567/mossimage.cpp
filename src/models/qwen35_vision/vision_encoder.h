@@ -102,6 +102,7 @@ class VisionEncoder {
   ~VisionEncoder();
   VisionEncoder(const VisionEncoder&) = delete;
   VisionEncoder& operator=(const VisionEncoder&) = delete;
+  std::size_t host_bytes() const;
 
   // Device bytes encode() takes from the arena stack for `patches` patches in all (weights, scratch and the output),
   // an upper bound from the architecture (the plan's figure before the file is read).

@@ -519,6 +519,10 @@ void pack_block_fp16_2lvl(BlockTensors& b, float* scale_base, SlotsMap* slots, c
 }
 }  // namespace
 
+std::size_t BlockWeights::resident_scale_bytes() const {
+  return fp16_2lvl_ ? mask_.count() * kBlockScaleFloats * sizeof(float) : 0;
+}
+
 void BlockWeights::enable_fp16_2lvl(cudaStream_t stream) {
   if (fp16_2lvl_ || kernels::sm75::fp16_weights()) return;
   std::size_t resident_count = 0;

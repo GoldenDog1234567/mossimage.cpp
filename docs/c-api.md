@@ -205,6 +205,16 @@ The request is planned as `mi_generate()` plans it: size, steps, CFG, LoRAs, con
 
 `mi_engine_free()` remains the hard unload: it frees everything, host copies and the embedding cache included.
 
+### Retained model weights
+
+When `mi_capabilities() & MI_CAP_MODEL_CACHE` is set, `mi_engine_model_cache_json(engine, &json)` returns the weights the engine holds **now**. It reads CPU bookkeeping without loading files, synchronizing the GPU or starting a job. Call between jobs or from a synchronous progress callback on the job thread. A job on another thread gives `MI_ERR_BUSY`; order the call against engine destruction as for `mi_cancel()`. On failure `json` is NULL. On success the UTF-8 string belongs to the calling thread: copy it before the next such call on that thread or thread exit. Do not free it.
+
+The JSON is an array, empty if no weights are held. Each row has `kind`, `path` (a source file or component directory), `host_bytes` and `vram_bytes`. Sum each column for retained weight storage, including aligned layouts and copies in both memories. This excludes unused arena capacity, streaming buffers, scratch, graphs, prompt embeddings, reference K/V and CUDA overhead. It is neither peak usage nor the plan for the next job.
+
+- `dit`: a loaded DiT adds `resident_blocks`, `total_blocks`, and, when partially resident, `stream_source` (`host` or `file`). Host bytes include pinned blocks, pristine weights and saved merged weights. Merged `adapters` are listed when the corresponding stack is available. A soft unload's retained source copy has host bytes only.
+- `text_encoder` includes any auxiliary tensors retained with the source (`host_aux_only: true` if those are its only host weights). `mini_encoder_projection` is separate, including when uploaded alongside the encoder.
+- `vision`, `vae_encoder`, `vae_decoder`, `control` and `time_embedding` cover the corresponding retained weights. A `lora` row covers the shared device allocation for side branches; its `path` is empty and `adapters` lists the contributing paths.
+
 ## Generation
 
 `mi_gen_params` mirrors the asset `parameters.json`:
@@ -686,6 +696,7 @@ mi_session_close(engine);
 | `MI_CAP_MINI_ENCODER` | 0x1000000 | set | `mi_engine_params.mini_encoder_projection`: a Mini Encoder student's projection to the MOSS conditioning |
 | `MI_CAP_SNAPREF` | 0x2000000 | set | [SnapRef adapters](#snapref-adapters): `mi_gen_params.snapref_adapter`, `snapref_mode`, `snapref_strength`, `snapref_fidelity` |
 | `MI_CAP_SNAPREF_MIX` | 0x4000000 | set | [SnapRef mixed roles](#snapref-adapters): independent character and style strengths, per-image roles and multi-character selection |
+| `MI_CAP_MODEL_CACHE` | 0x8000000 | set | [`mi_engine_model_cache_json()`](#retained-model-weights): retained host and device weights |
 
 `MI_CAP_TIERS` covers `TURBO` as well. `mi_engine_params.dit_direct_io` has no bit of its own: it comes with the 160-byte `mi_engine_params`, which every library with `MI_CAP_PRELOAD` accepts.
 

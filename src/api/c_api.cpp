@@ -919,7 +919,8 @@ uint32_t mi_capabilities(void) {
          MI_CAP_DISTILL | MI_CAP_SYSTEM_CUDA | MI_CAP_CONTROL | MI_CAP_ACCEL | MI_CAP_PRELOAD | MI_CAP_RELEASE |
          MI_CAP_TE_HOST_PIN | MI_CAP_PROGRESS_FRACTION | MI_CAP_INSPECT |
          MI_CAP_COMPONENTS | MI_CAP_REFERENCE_IMAGES | MI_CAP_CHECK | MI_CAP_VISION_REFERENCES |
-         MI_CAP_VISION_GUIDANCE | MI_CAP_BF16_FAST | MI_CAP_MINI_ENCODER | MI_CAP_SNAPREF | MI_CAP_SNAPREF_MIX;
+         MI_CAP_VISION_GUIDANCE | MI_CAP_BF16_FAST | MI_CAP_MINI_ENCODER | MI_CAP_SNAPREF | MI_CAP_SNAPREF_MIX |
+         MI_CAP_MODEL_CACHE;
 }
 
 mi_status mi_probe(mi_probe_info* info) {
@@ -1118,6 +1119,18 @@ mi_status mi_engine_release(mi_engine* engine, int32_t keep_host_copy, mi_releas
     const mi_release_info info = engine->adapter->release(keep_host_copy != 0, *engine->gate.cancel_flag(), &cancelled);
     if (out != nullptr) write_output(out, info);
     return cancelled ? MI_CANCELLED : MI_OK;  // cancelled before it started: nothing was released
+  });
+}
+
+mi_status mi_engine_model_cache_json(mi_engine* engine, const char** out_json) {
+  if (out_json != nullptr) *out_json = nullptr;
+  return guarded([&] {
+    require(engine, "engine");
+    require(out_json, "out_json");
+    thread_local std::string snapshot;
+    engine->gate.read_models([&] { snapshot = engine->adapter->pipeline().model_cache_json(); });
+    *out_json = snapshot.c_str();
+    return MI_OK;
   });
 }
 

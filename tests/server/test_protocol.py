@@ -301,7 +301,7 @@ class CpuProtocolTest(ProtocolTestBase):
                                                "te_host_pin": True, "progress_fraction": True, "inspect": True,
                                                "references": True, "check": True, "components": True,
                                                "vision_references": True, "vision_guidance": True, "bf16_fast": True,
-                                               "snapref": True, "snapref_mix": True, "mini_encoder": True})
+                                               "snapref": True, "snapref_mix": True, "mini_encoder": True, "model_cache": True})
         self.assertEqual(set(res["values"]), {"mode", "block_path", "tier", "attention", "dit_direct_io", "te_host_pin",
                                               "sampler", "scheduler", "noise_layout", "noise_source", "resize",
                                               "mask_encoding", "step_cache", "lora_placement", "snapref.mode",
@@ -334,6 +334,8 @@ class CpuProtocolTest(ProtocolTestBase):
 
     def test_status_and_idle_commands_without_engine(self):
         self.assertEqual(self.server.call("status")["result"], {"state": "unloaded"})
+        self.assertEqual(self.server.call("status", {"model_cache": True})["result"], {"state": "unloaded", "model_cache": []})
+        self.assertError(self.server.call("status", {"model_cache": 1}, id="bad"), "invalid_params", "bad")
         self.assertEqual(self.server.call("cancel")["result"], {"cancelling": False})
         self.assertEqual(self.server.call("unload")["result"], {"unloaded": False})
         self.assertError(self.server.call("generate", {"prompt": "a cat", "output": "x.png"}, id=7), "no_engine", 7)
@@ -1209,7 +1211,9 @@ class GpuProtocolTest(ProtocolTestBase):
         params = {"model": self.fake_bundle(), "tier": "reference", "mode": "min_memory"}
         self.assertIn("result", server.call("load", params))
         time.sleep(0.6)
-        self.assertEqual(server.call("status")["result"]["state"], "idle")
+        status = server.call("status", {"model_cache": True})["result"]
+        self.assertEqual(status["state"], "idle")
+        self.assertEqual(status["model_cache"], [])  # load alone does not make the requested weights resident
         time.sleep(0.7)  # status must not keep the engine alive
         self.assertEqual(server.call("status")["result"], {"state": "unloaded"})
         self.assertIn("result", server.call("session_open"))
@@ -1303,6 +1307,8 @@ class GpuProtocolTest(ProtocolTestBase):
         self.assertWholeJobProgress(mine[1:])
         if not done["preload_note"]:
             self.assertIn("dit_load", phases)
+            cache = self.server.call("status", {"model_cache": True})["result"]["model_cache"]
+            self.assertTrue(any(row["kind"] == "dit" and row["vram_bytes"] > 0 for row in cache), cache)
         self.assertEqual(self.server.call("status")["result"]["state"], "idle")
         # release with the host copy: answered when it ends, with the stats.
         rid = self.server.send("release", {"keep_host_copy": True}, id="r1")
@@ -1313,6 +1319,9 @@ class GpuProtocolTest(ProtocolTestBase):
         self.assertIs(stats["cancelled"], False)
         self.assertGreater(stats["vram_released_bytes"], 0)
         print("release:", stats, file=sys.stderr)
+        cache = self.server.call("status", {"model_cache": True})["result"]["model_cache"]
+        self.assertFalse(any(row["vram_bytes"] for row in cache), cache)
+        self.assertEqual(any(row["kind"] == "dit" for row in cache), stats["dit_host_copy"])
         self.assertEqual(self.server.call("status")["result"]["state"], "idle")  # the engine stays
         # generate: the DiT comes back from the host copy.
         out = os.path.join(self.tmp, "after_release.png")
@@ -1778,8 +1787,10 @@ class GpuProtocolTest(ProtocolTestBase):
         while not any(e["event"] == "progress" and e["phase"] == "denoise" and e["step"] >= 2 for e in events):
             events.append(self.server.read(GPU_TIMEOUT))
         # Mid-run, after measured steps: the status has the whole-job fields, the eta known.
-        st = self.server.response(self.server.send("status"), events=events)["result"]
+        st = self.server.response(self.server.send("status", {"model_cache": True}), events=events)["result"]
         self.assertEqual(st["state"], "generating", st)
+        self.assertEqual(st["model_cache_phase"], "denoise")
+        self.assertTrue(any(row["kind"] == "dit" and row["vram_bytes"] > 0 for row in st["model_cache"]))
         self.assertStatusProgress(st)
         self.assertIsNotNone(st["eta_seconds"], st)
         cid = self.server.send("cancel", {"id": "other"})

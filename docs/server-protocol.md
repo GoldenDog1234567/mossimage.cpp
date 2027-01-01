@@ -99,7 +99,7 @@ Params (all optional):
                      "control": true, "accel": true, "preload": true, "release": true, "certificate_dirs": false,
                      "te_host_pin": true, "progress_fraction": true, "inspect": true, "references": true,
                      "check": true, "components": true, "vision_references": true, "vision_guidance": true,
-                     "bf16_fast": true, "snapref": true, "snapref_mix": true, "mini_encoder": true},
+                     "bf16_fast": true, "snapref": true, "snapref_mix": true, "model_cache": true, "mini_encoder": true},
     "values": {"mode": ["min_memory", "balanced", "max_speed"], "block_path": ["default", "op_by_op", "fused", "fused_graphs"],
                "tier": ["reference", "high", "turbo"], "attention": ["default", "exact", ...], ...,
                "sampler": ["euler", "ab2", ...], ..., "step_cache": ["off", "fbcache"],
@@ -147,6 +147,7 @@ The server's environment steers the search: `MOSSINFER_CUDA_LIBS` (`auto`: the b
 | `bf16_fast` | `MI_CAP_BF16_FAST` | true | `load`'s `bf16_fast` (requires sm_80+ at run time) |
 | `snapref` | `MI_CAP_SNAPREF` | true | `generate`'s, `preload`'s and `check`'s `snapref` (a SnapRef adapter reads `references`) |
 | `snapref_mix` | `MI_CAP_SNAPREF_MIX` | true | `character_style` and `mix` with independent character and style strengths |
+| `model_cache` | `MI_CAP_MODEL_CACHE` | true | `status` with `model_cache: true` reports retained model weights |
 | `mini_encoder` | `MI_CAP_MINI_ENCODER` | true | `load`'s `mini_encoder_projection` |
 | `accel` | `MI_CAP_ACCEL` | true | `generate`'s `cfg_truncation`, `step_cache`, `step_cache_threshold` |
 | `preload` | `MI_CAP_PRELOAD` | true | the `preload` method |
@@ -416,6 +417,17 @@ When nothing runs, the answer is `{"cancelling": false}`. When another job runs,
 ```
 
 `state` is `"unloaded"` (no engine), `"idle"`, `"generating"`, `"preloading"` or `"releasing"`; the last two appear only to a client that sent `preload` or `release`. `model` and `mode` are present when an engine is loaded. While a job runs, `generating_id` is its id and `cancelling` says whether a cancel was requested; the progress fields (`phase`, `step`, `total_steps`, `elapsed_seconds`, `fraction`, `eta_seconds`) are present while generating or preloading. They are the last `progress` event's (before the first one: `phase` `null`, `fraction` 0 and `eta_seconds` `null`; on a library without them both stay `null`).
+
+When `hello.capabilities.model_cache` is true, request `model_cache` explicitly to include the device ordinal (if loaded) and [retained model weights](c-api.md#retained-model-weights). The default `status` omits these fields. Neither form resets the idle-unload timer.
+
+```
+>> {"id": 4, "method": "status", "params": {"model_cache": true}}
+<< {"id": 4, "result": {"state": "idle", "model": "/models/base", "mode": "balanced", "device": 0,
+    "model_cache": [{"kind": "dit", "path": "/models/base/transformer", "host_bytes": 0,
+                     "vram_bytes": 1048738560, "resident_blocks": 7, "total_blocks": 42, "stream_source": "file"}]}}
+```
+
+Idle: a fresh array of the weights actually held, possibly `[]` even after `load`. Unloaded: `[]`. Generating or preloading: a snapshot at entry to `model_cache_phase`, not a per-step measurement. Before the first phase, during release, or if no safe snapshot is available, `model_cache` is `null`. Read again after `done` or the release response. Paths are local to the engine; a browser front end should map them to display names.
 
 ### `inspect`
 

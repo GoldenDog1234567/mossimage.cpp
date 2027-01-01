@@ -810,6 +810,7 @@ MossDit::MossDit(const weights::ModelIndex& index, const quant::QuantIndex* quan
   }
   const auto t0 = std::chrono::steady_clock::now();
   gemm_workspace_ = arena.alloc_persistent(kernels::Gemm::kWorkspaceBytes);
+  const std::size_t weight_start = arena.persistent_used();
   weights::ReaderCache readers(index, direct_io, host_files);
   runtime::PinnedRing ring(streams.copy());
   const auto check_cancel = [&] {
@@ -1075,6 +1076,7 @@ MossDit::MossDit(const weights::ModelIndex& index, const quant::QuantIndex* quan
     MI_CUDA_CHECK(cudaStreamSynchronize(nullptr));
   }
   load_stats_.direct = readers.all_direct();
+  vram_weight_bytes_ = arena.persistent_used() - weight_start + blocks_->resident_scale_bytes();
   for (cudaEvent_t& e : block_done_) MI_CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
   load_stats_.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }

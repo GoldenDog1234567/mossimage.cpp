@@ -59,7 +59,7 @@ Lowest VRAM against normal use at 1024×1024. `min_memory` streams the DiT and c
 - [docs/hip.md](docs/hip.md): `moss-infer-hip`, the ROCm 7 backend for AMD GPUs on Linux.
 - [docs/vulkan.md](docs/vulkan.md): `moss-infer-vulkan`, the Vulkan fallback for GPUs the CUDA engine does not support.
 - [CONTRIBUTING.md](CONTRIBUTING.md): build presets, testing, commit conventions and pull request guidelines.
-- The independent Flask WebUI lives in the sibling `../webui` directory in this checkout. See `../webui/README.md` for setup and ComfyUI model discovery.
+- [webui/README.md](webui/README.md): the Flask workbench, ComfyUI model discovery, UNet and LoRA refresh, and inspection of cached weights in RAM and VRAM.
 
 ## Build from source
 

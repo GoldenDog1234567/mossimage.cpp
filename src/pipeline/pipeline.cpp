@@ -861,6 +861,71 @@ std::int64_t schedule_steps(const Request& req) {
 Pipeline::Pipeline(PipelineOptions options) : impl_(std::make_unique<Impl>(std::move(options))) {}
 Pipeline::~Pipeline() = default;
 
+std::string Pipeline::model_cache_json() const {
+  const Impl& m = *impl_;
+  std::string rows = "[";
+  const auto add = [&](const char* kind, const std::filesystem::path& path, std::size_t host, std::size_t vram,
+                       const std::string& extra = "") {
+    if (!host && !vram) return;
+    if (rows.size() > 1) rows += ',';
+    rows += std::string("{\"kind\":\"") + kind + "\",\"path\":" + json_escape(util::path_utf8(path)) +
+            ",\"host_bytes\":" + std::to_string(host) + ",\"vram_bytes\":" + std::to_string(vram) + extra + "}";
+  };
+  // A stack may already have changed for the next request while the old DiT is still resident.
+  const auto adapters = [&](bool merged) {
+    std::string names = "[";
+    if (m.lora_stack) {
+      for (int i = 0; i < m.lora_stack->files(); ++i) {
+        const auto& file = m.lora_stack->reports()[static_cast<std::size_t>(i)];
+        if (!(merged ? file.merged : file.side_branch)) continue;
+        if (names.size() > 1) names += ',';
+        names += json_escape(util::path_utf8(m.lora_stack->spec(i).path));
+      }
+    }
+    return ",\"adapters\":" + names + "]";
+  };
+  if (m.dit) {
+    const auto& r = m.dit->residency();
+    std::string extra = ",\"resident_blocks\":" + std::to_string(r.resident_blocks) +
+                        ",\"total_blocks\":" + std::to_string(moss_dit::kNumBlocks);
+    if (r.streamed()) {
+      extra += r.source == moss_dit::StreamSource::kHostPinned ? ",\"stream_source\":\"host\"" : ",\"stream_source\":\"file\"";
+    }
+    if (!m.dit_merge_key.empty() && m.dit_merge_key == m.lora_files_key) extra += adapters(true);
+    add("dit", m.dit_src->path, m.dit->host_weight_bytes(), m.dit->vram_weight_bytes(), extra);
+  }
+  if (m.dit_host) add("dit", m.dit_host_src->path, m.dit_host_bytes(), 0);
+  // A retained source may still own a projection or auxiliary tensors after eviction of its encoder.
+  for (const auto& [key, t] : m.te_sources) {
+    const auto* current = m.te ? m.te_src : m.te_kept_src;
+    const auto layers = current == t.get() ? m.te_host_bytes() : 0;
+    auto vram = m.te && m.te_src == t.get() ? m.te->vram_resident_bytes() : 0;
+    std::size_t aux = 0;
+    if (t->model) {
+      for (const auto& [name, data] : t->model->bf16_tensors()) aux += data.size() * sizeof(std::uint16_t);
+      if (const auto* projection = t->model->projection()) {
+        const auto device = vram ? projection->persistent_bytes() : 0;
+        add("mini_encoder_projection", m.options.mini_encoder_projection, projection->host_bytes(), device);
+        vram -= device;  // included in TextEncoder::vram_resident_bytes()
+      }
+    }
+    add("text_encoder", t->path, layers + aux, vram, !layers && aux ? ",\"host_aux_only\":true" : "");
+  }
+  if (m.vision) add("vision", m.vision_path, m.vision->host_bytes(), 0);
+  if (m.encoder) add("vae_encoder", m.encoder_src->file, 0, m.encoder_src->persistent);
+  if (m.vae) add("vae_decoder", m.vae_src->path, 0, m.vae_weight_bytes);
+  if (m.control_emb) add("control", m.control_file->path, 0, m.control_emb->device_bytes());
+  if (m.lora_sb && !m.options.plan_only) add("lora", {}, 0, m.lora_sb->device_bytes(), adapters(false));
+  if (m.time_embedding) {
+    const auto& t = *m.time_embedding;
+    const auto count = t.w0.size() + t.b0.size() + t.w2.size() + t.b2.size() + t.mod_bias.size() + t.head_bias.size();
+    const bool applied = m.dit && m.dit->has_time_embedding();
+    add("time_embedding", m.options.time_embedding_file, count * sizeof(float) * (applied ? 2 : 1),
+        applied ? m.dit->time_bias_bytes() : 0);
+  }
+  return rows + "]";
+}
+
 ReleaseReport Pipeline::release_device_memory(bool keep_host_copy, const std::atomic<bool>* cancel) {
   Impl& m = *impl_;
   ReleaseReport rep;

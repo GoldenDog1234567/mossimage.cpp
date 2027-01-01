@@ -520,6 +520,7 @@ struct Pipeline::Impl {
   std::string control_key;
   moss_dit::InputExtension control_ext;
   std::unique_ptr<flux2_vae::Flux2VaeDecoder> vae;
+  std::size_t vae_weight_bytes = 0;  // valid while vae is held
   const VaeSource* vae_src = nullptr;
   std::map<std::string, std::unique_ptr<VaeSource>> vae_sources;
   std::unique_ptr<weights::ModelIndex> vae_file;  // options.vae_file's index (vae_file_index)
@@ -1317,8 +1318,10 @@ struct Pipeline::Impl {
       throw runtime::BudgetError(persistent + stack_need, arena->available());
     }
     const auto t0 = Clock::now();
+    const auto before = arena->persistent_used();
     vae = std::make_unique<flux2_vae::Flux2VaeDecoder>(*v.index, *arena, streams, false, options.direct_io, nullptr,
                                                      v.file != nullptr);
+    vae_weight_bytes = arena->persistent_used() - before;
     vae_src = &v;
     tm.vae_load_s += since(t0);
     sample_memory();

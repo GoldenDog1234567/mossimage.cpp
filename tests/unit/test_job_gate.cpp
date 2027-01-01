@@ -45,6 +45,23 @@ TEST(JobGate, OneJobAtATime) {
   JobGate::Job c = g.begin(Kind::kEngine);  // free again
 }
 
+TEST(JobGate, ModelInspectionIsReadOnlyAndOwnedByTheJobThread) {
+  JobGate g;
+  int reads = 0;
+  const auto inspect = [&] { g.read_models([&] { ++reads; }); };
+  {
+    auto job = g.begin(Kind::kEngine);
+    g.cancel();
+    inspect();  // synchronous callback
+    EXPECT_THROW(std::async(std::launch::async, inspect).get(), JobGate::Busy);
+    EXPECT_TRUE(g.cancel_flag()->load());
+  }
+  inspect();
+  g.close_engine();
+  EXPECT_THROW(inspect(), JobGate::Refused);
+  EXPECT_EQ(reads, 2);
+}
+
 TEST(JobGate, SessionAndRunStates) {
   JobGate g;
   EXPECT_EQ(refusal<JobGate::Refused>([&] { JobGate::Job j = g.begin(Kind::kSession); }), "no session is open");

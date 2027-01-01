@@ -80,6 +80,8 @@ class JobGate {
   // Runs `read` under the gate's mutex while a run is open and not ending (Refused otherwise): reads of the run's state
   // between steps, against the step's own updates made through locked().
   void read_run(const std::function<void()>& read) const;
+  // CPU-only inspection between jobs or synchronously in a callback of the job that owns the models.
+  void read_models(const std::function<void()>& read) const;
   // Runs `f` under the gate's mutex (the running job's updates of state read_run reads).
   void locked(const std::function<void()>& f) const;
 

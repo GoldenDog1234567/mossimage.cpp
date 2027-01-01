@@ -720,6 +720,9 @@ class Pipeline {
   Pipeline(const Pipeline&) = delete;
   Pipeline& operator=(const Pipeline&) = delete;
 
+  // Retained model storage, read between calls or from a synchronous callback on the owning thread.
+  std::string model_cache_json() const;
+
   // Not thread-safe; one generation at a time per instance. Throws planner::BudgetError (before any phase) when
   // the request cannot fit the budgets in any mode, std::invalid_argument on an invalid request.
   Result generate(const Request& request, const GenerateControl& control = {});

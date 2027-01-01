@@ -413,6 +413,9 @@ class MossDit {
   const Residency& residency() const { return blocks_->residency(); }
   // Host memory the block provider holds (pinned rings or the pinned copy of the streamed blocks).
   std::size_t host_bytes() const { return host_bytes_; }
+  // Retained weights only: no streaming slots, file reader rings or GEMM workspace.
+  std::size_t host_weight_bytes() const { return blocks_->host_resident_bytes() + pristine_bytes() + memo_bytes(); }
+  std::size_t vram_weight_bytes() const { return vram_weight_bytes_; }
   // Streaming diagnostics of the last forward() / summed since reset_stream_stats() (all zero when every block is
   // resident). Reading them waits for the forward's GPU work.
   const StreamStats& last_stream_stats() { return blocks_->last_stats(); }
@@ -441,6 +444,8 @@ class MossDit {
   // forwards; `te` is copied.
   void set_time_embedding(const TimeEmbeddingFp32* te);
   bool has_time_embedding() const { return te_ != nullptr; }
+  // The device buffer also holds the current timestep, which is not a weight.
+  std::size_t time_bias_bytes() const { return te_ ? te_buf_.size() - kDim * sizeof(float) : 0; }
 
   // Stack bytes forward() needs for a latent grid of height x width (= image size / 16) and the rows'
   // text lengths, in row order, with block path `path`; also enough for any subset of these rows. The fused paths
@@ -571,6 +576,7 @@ class MossDit {
   TextBlock text_blocks_[2];
   std::unique_ptr<BlockWeights> blocks_;
   std::size_t host_bytes_ = 0;
+  std::size_t vram_weight_bytes_ = 0;
   BlockPath path_ = BlockPath::kFused;
   StepGraphs graphs_{kGraphCapacity};  // per-block graphs of a few step shapes
   // Step shapes of the last graph_window_ forwards, oldest first, each once (graphs are captured once a shape recurs).

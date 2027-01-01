@@ -373,6 +373,8 @@ VisionEncoder::VisionEncoder(const std::filesystem::path& te_file) : impl_(std::
 
 VisionEncoder::~VisionEncoder() = default;
 
+std::size_t VisionEncoder::host_bytes() const { return impl_->packed_weights.size(); }
+
 std::size_t VisionEncoder::workspace_bytes(std::int64_t patches) {
   // Weights as stored: the blocks' linears INT8 (+ f32 scales, bf16 biases), the rest bf16 (bf16 linears counted at
   // two bytes per weight bound an all-bf16 file too), each tensor aligned.

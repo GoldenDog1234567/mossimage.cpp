@@ -225,6 +225,7 @@ class BlockWeights {
   bool resident(int block) const { return mask_.test(static_cast<std::size_t>(block)); }
   int streamed_blocks() const { return static_cast<int>(streamed_.size()); }
   std::size_t host_resident_bytes() const;  // pinned host copy held (kHostPinned)
+  std::size_t resident_scale_bytes() const;  // two-level FP16 scales, excluding streaming slots
 
   // sm_75 (kernels::sm75::fp16_weights()): converts the resident blocks' bf16 linear weights to fp16 in place, so the
   // fp16 GEMM path can consume them (the views are marked kF16). Streamed blocks are converted by Pass::acquire(),

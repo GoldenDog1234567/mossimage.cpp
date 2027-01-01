@@ -437,6 +437,8 @@ The full protocol, with an example of every message, is in [server-protocol.md](
 
 **One generation at a time.** A second `generate` while one runs is answered with `busy`, so queue requests in the launcher. The same holds for `preload` and `release`: one job at a time. `done` is written only after the server is idle again, so the next `generate` can go out as soon as `done` is read.
 
+**Showing cached models.** If `hello.capabilities.model_cache` is true, send [`status` with `{"model_cache":true}`](server-protocol.md#status) on opening the view, phase changes, reconnect and job completion. The response distinguishes a phase-entry snapshot, an empty cache and an unavailable reading. Use the reported bytes, not file sizes or the last plan. The [Flask WebUI](../webui/README.md) also shows how to refresh UNet and LoRA choices from a ComfyUI library while the engine is running.
+
 ### Fast switching
 
 A launcher that shares the GPU with other tabs or applications keeps the engine and moves the weights between VRAM and RAM:

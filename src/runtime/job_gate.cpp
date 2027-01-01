@@ -60,6 +60,15 @@ void JobGate::read_run(const std::function<void()>& read) const {
   read();
 }
 
+void JobGate::read_models(const std::function<void()>& read) const {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (closed_ || teardown_) throw Refused("the engine is being freed");
+  if (ending_ || (busy_ && job_thread_ != std::this_thread::get_id())) {
+    throw Busy("another call is running on this engine");
+  }
+  read();
+}
+
 void JobGate::locked(const std::function<void()>& f) const {
   std::lock_guard<std::mutex> lock(mu_);
   f();

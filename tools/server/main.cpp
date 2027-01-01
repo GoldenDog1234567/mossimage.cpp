@@ -812,6 +812,8 @@ class Server {
     Kind kind = Kind::kGenerate;
     std::atomic<bool> cancel{false};
     std::atomic<int> phase{-1};
+    std::mutex cache_mu;
+    std::string model_cache;  // owned snapshot at phase entry; the dispatcher never walks a busy pipeline
     std::atomic<int> step{0}, total_steps{0};
     std::atomic<double> elapsed{0};
     std::atomic<double> fraction{0}, eta{-1};  // < 0: unknown
@@ -881,6 +883,7 @@ class Server {
            ",\"bf16_fast\":" + tf(caps & MI_CAP_BF16_FAST) +
            ",\"snapref\":" + tf(caps & MI_CAP_SNAPREF) +
            ",\"snapref_mix\":" + tf(caps & MI_CAP_SNAPREF_MIX) +
+           ",\"model_cache\":" + tf(caps & MI_CAP_MODEL_CACHE) +
            ",\"mini_encoder\":" + tf(caps & MI_CAP_MINI_ENCODER) +
            "},\"values\":{" + values + "},\"probe\":{\"driver_cuda_version\":" +
            std::to_string(probe.driver_cuda_version) + ",\"runtime_cuda_version\":" + std::to_string(probe.runtime_cuda_version) +
@@ -1248,7 +1251,8 @@ class Server {
   }
 
   std::string status(const Params& p) {
-    p.only({});
+    p.only({"model_cache"});
+    const bool cache = p.boolean("model_cache").value_or(false);
     const bool running = generating();
     const Kind kind = running ? job_->kind : Kind::kGenerate;
     const char* state = engine_ == nullptr        ? "unloaded"
@@ -1258,6 +1262,23 @@ class Server {
                                                   : "generating";
     std::string s = "{\"state\":\"" + std::string(state) + "\"";
     if (engine_ != nullptr) s += ",\"model\":" + str(*selection_->model) + ",\"mode\":\"" + mode_name(selection_->e.mode) + "\"";
+    if (cache) {
+      if (engine_ != nullptr) s += ",\"device\":" + std::to_string(selection_->e.device_index);
+      s += ",\"model_cache\":";
+      if (engine_ == nullptr) {
+        s += "[]";
+      } else if (running) {
+        const std::lock_guard<std::mutex> lock(job_->cache_mu);
+        s += job_->model_cache.empty() ? "null" : job_->model_cache.c_str();
+        const int phase = job_->phase.load();
+        if (phase >= 0) s += ",\"model_cache_phase\":" + str(phase_name(static_cast<mi_phase>(phase)));
+      } else {
+        const char* json = nullptr;
+        const auto st = mi_engine_model_cache_json(engine_, &json);
+        if (st != MI_OK && st != MI_ERR_BUSY) throw_status(st);
+        s += json ? json : "null";
+      }
+    }
     if (running) {
       // generating_id names the running job of any kind (the field predates preload and release).
       s += ",\"generating_id\":" + job_->id;
@@ -2568,7 +2589,17 @@ class Server {
     Job& job = *w.job;
     // A cancel that arrived before mi_generate() was entered: it lands now, at the first phase start.
     if (job.cancel.load()) mi_cancel(w.engine);
-    job.phase.store(p->phase);
+    if (job.phase.load() != p->phase) {
+      const char* json = nullptr;
+      mi_engine_model_cache_json(w.engine, &json);
+      const std::lock_guard<std::mutex> lock(job.cache_mu);
+      try {
+        job.model_cache = json ? json : "";
+      } catch (const std::bad_alloc&) {
+        job.model_cache.clear();  // inspection must never fail the job or publish the previous phase's weights
+      }
+      job.phase.store(p->phase);
+    }
     job.step.store(p->step);
     job.total_steps.store(p->total_steps);
     job.elapsed.store(p->elapsed_seconds);
