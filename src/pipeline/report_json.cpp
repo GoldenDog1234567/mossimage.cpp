@@ -301,7 +301,15 @@ std::string references_json(const Request& q, const Result& r) {
   if (!r.references.snapref_bank.empty()) {
     o << ", \"snapref\": {\"adapter\": " << json_escape(util::path_utf8(q.snapref.adapter))
       << ", \"bank\": " << json_escape(r.references.snapref_bank) << ", \"strength\": " << q.snapref.strength
-      << ", \"fidelity\": " << q.snapref.fidelity << ", \"cache_hits\": " << r.references.cache_hits << "}";
+      << ", \"fidelity\": " << q.snapref.fidelity << ", \"cache_hits\": " << r.references.cache_hits
+      << ", \"mode\": " << json_escape(q.snapref.mode) << ", \"branches\": [";
+    for (std::size_t i = 0; i < r.references.snapref_branches.size(); ++i) {
+      const auto& b = r.references.snapref_branches[i];
+      o << (i ? ", " : "") << "{\"bank\": " << json_escape(b.mode) << ", \"strength\": " << b.strength << ", \"images\": [";
+      for (std::size_t j = 0; j < b.images.size(); ++j) o << (j ? ", " : "") << b.images[j];
+      o << "]}";
+    }
+    o << "]}";
   }
   o << "}";
   return o.str();

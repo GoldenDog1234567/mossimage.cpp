@@ -301,14 +301,14 @@ class CpuProtocolTest(ProtocolTestBase):
                                                "te_host_pin": True, "progress_fraction": True, "inspect": True,
                                                "references": True, "check": True, "components": True,
                                                "vision_references": True, "vision_guidance": True, "bf16_fast": True,
-                                               "snapref": True, "mini_encoder": True})
+                                               "snapref": True, "snapref_mix": True, "mini_encoder": True})
         self.assertEqual(set(res["values"]), {"mode", "block_path", "tier", "attention", "dit_direct_io", "te_host_pin",
                                               "sampler", "scheduler", "noise_layout", "noise_source", "resize",
                                               "mask_encoding", "step_cache", "lora_placement", "snapref.mode",
                                               "guidance", "output", "dtype"})
         self.assertEqual(res["values"]["tier"], ["reference", "high", "turbo"])  # exactly the accepted names
         self.assertEqual(res["values"]["mode"], ["min_memory", "balanced", "max_speed"])
-        self.assertEqual(res["values"]["snapref.mode"], ["auto", "character", "style", "multi"])
+        self.assertEqual(res["values"]["snapref.mode"], ["auto", "character", "style", "multi", "character_style", "mix"])
         probe = res["probe"]
         self.assertGreaterEqual(probe["device_count"], probe["supported_device_count"])
         self.assertIn(probe["recommended_flavour"], ("cu12", "cu13", ""))
@@ -615,7 +615,13 @@ class CpuProtocolTest(ProtocolTestBase):
             ({"snapref": {}}, '"snapref.adapter" is required'),
             ({"snapref": {"adapter": ""}}, '"snapref.adapter" must be a non-empty string'),
             ({"snapref": {"adapter": adapter + ".missing"}}, "snapref.adapter: file not found"),
-            (snap(mode="sketch"), '"snapref.mode" must be "auto", "character", "style" or "multi"'),
+            (snap(mode="sketch"), '"snapref.mode" must be "auto", "character", "style", "multi", "character_style" or "mix"'),
+            (snap(character_strength=-0.1), '"snapref.character_strength" must be a number from 0 to 2'),
+            (snap(style_strength=2.1), '"snapref.style_strength" must be a number from 0 to 2'),
+            (snap(style_share=-2), '"snapref.style_share" must be a number from -1 to 1'),
+            (snap(multi_character=1), '"snapref.multi_character" must be a boolean'),
+            (snap(mode="mix", mix_roles="other"), 'snapref.mix_roles needs one'),
+            (snap(mode="mix", mix_roles="char,style"), 'snapref.mix_roles needs one'),
             (snap(mode=1), '"snapref.mode" must be'),
             (snap(strength=-1), '"snapref.strength" must be a number >= 0'),
             (snap(strength="1"), '"snapref.strength" must be a number'),
@@ -640,6 +646,9 @@ class CpuProtocolTest(ProtocolTestBase):
         # Every valid value passes the pre-check (the missing engine answers next).
         preload = {"references": base["references"]}
         for i, params in enumerate([snap(), snap(mode="style", strength=0.5, fidelity=0.4),
+                                    snap(mode="mix", mix_roles="cs", character_strength=0.8, style_strength=2, multi_character=True),
+                                    snap(mode="character_style", character_strength=0, style_strength=0),
+                                    snap(mode="character_style", style_share=0.5),
                                     dict(snap(), loras=[{"path": adapter, "strength": 0.75}], lora_placement="merge"),
                                     dict(snap(), loras=[{"path": adapter}], lora_placement="side_branch"),
                                     snap(mode="character", strength=0), snap(mode="auto", strength=2, fidelity=0)]):
@@ -1608,6 +1617,46 @@ class GpuProtocolTest(ProtocolTestBase):
             self.assertIn(text, message)
             for c_name in ("mi_", "MI_", "_dir", "_path", "init_image_path", "mask_path"):
                 self.assertNotIn(c_name, message)
+
+    def test_snapref_mixed_reads(self):
+        """The two reads have their own banks, strengths and roles; only draw gains may reuse the same K/V."""
+        adapter = os.environ.get("MOSS_SNAPREF_V4")
+        if not adapter:
+            self.skipTest("set MOSS_SNAPREF_V4 to a SnapRef Moss v4 adapter")
+        self.load_base()
+        a, b = (os.path.join(self.tmp, name + ".png") for name in ("a", "b"))
+        write_png(a, 96, 96, lambda x, y: (2 * x, 2 * y, 50))
+        write_png(b, 128, 64, lambda x, y: (40, 3 * y, 2 * x))
+
+        def image(name, mode="mix", refs=(a, b), hits=None, **options):
+            params = dict(prompt="a red apple on a wooden table", negative_prompt="blur", width=128, height=128,
+                          cfg=2, steps=2, seed=42, save_metadata=False, output=os.path.join(self.tmp, name + ".png"))
+            if mode:
+                params.update(references=dict(images=refs, max_edge=96),
+                              snapref=dict(adapter=adapter, mode=mode, fidelity=0.5, **options))
+            events = []
+            gid = self.server.send("generate", params)
+            self.assertEqual(self.server.response(gid, events=events)["result"], {"accepted": True})
+            done = self.wait_done(gid, events)
+            self.assertEqual(done["status"], "ok", done)
+            result = done["report"].get("references")
+            if hits is not None:
+                self.assertTrue(result)
+                self.assertEqual(result["snapref"]["cache_hits"], hits)
+                self.assertEqual(result["prefills"], 0 if hits else len(result["snapref"]["branches"]))
+            pixels = b"".join(data for kind, data in png_chunks(done["image"]) if kind == b"IDAT")
+            self.assertTrue(pixels)
+            return pixels
+
+        mixed = image("mixed", hits=0)
+        self.assertNotEqual(image("stronger", style_strength=1.5, hits=1), mixed)
+        self.assertEqual(image("again", hits=1), mixed)
+        self.assertNotEqual(image("swap", mix_roles="style,char", hits=0), mixed)
+        self.assertEqual(image("char", style_strength=0), image("single-char", "character", (a,)))
+        self.assertEqual(image("style", character_strength=0), image("single-style", "style", (b,)))
+        self.assertEqual(image("off", character_strength=0, style_strength=0), image("plain", None))
+        shared = image("shared", "character_style", character_strength=0.5, style_strength=0.5)
+        self.assertEqual(image("legacy", mix_roles="cs,cs", style_share=0.5, hits=1), shared)
 
     def test_snapref_lora_cache(self):
         """The same engine must prefill again after a strength change, including with only side branches."""

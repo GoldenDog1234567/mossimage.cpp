@@ -58,7 +58,9 @@ constexpr const char* kUsage =
     "                           [--control <file> [--control-scale S] [--control-image <kind>=<png|jpg>\n"
     "                            [--control-strength X] [--control-start X] [--control-end X]]...]\n"
     "                           [--reference <png|jpg>]... [--reference-max-edge N]\n"
-    "                           [--snapref <file> [--snapref-mode auto|character|style|multi]\n"
+    "                           [--snapref <file> [--snapref-mode auto|character|style|multi|character_style|mix]\n"
+    "                            [--snapref-character-strength X] [--snapref-style-strength X] [--snapref-style-share X]\n"
+    "                            [--snapref-mix-roles char,style,...] [--snapref-multi-character]\n"
     "                            [--snapref-strength X] [--snapref-fidelity X]]\n"
     "                           [--lora-placement default|merge|side_branch]\n"
     "`moss-infer check` takes the same options (-o optional): it checks them and plans the request as generate would,\n"
@@ -121,6 +123,9 @@ constexpr const char* kUsage =
     "edit workflow's 22) skips only the rows, not the references.\n"
     "--snapref loads a SnapRef Moss TA adapter. It reads the --reference images using independent attention.\n"
     "Strength 0 disables it; fidelity 1 (default) applies it only to the positive CFG row.\n"
+    "character_style reads each image twice; mix assigns char, style or cs (both) per image (first char, rest style).\n"
+    "Both modes take independent multipliers (0..2, default 1), or a legacy style share (0..1) overriding them.\n"
+    "--snapref-multi-character prefers the multi bank for two or more character inputs.\n"
     "--lora-placement sets where low-rank adapters on the DiT blocks go: side_branch (fast loads, instant strength\n"
     "changes, a per-step cost: ~5 % on bf16, ~12 % on INT8 for the edit adapter), merge (merged at load: no per-step\n"
     "cost; bf16 and INT8 ConvRot256 on GPU when scratch fits; INT8 requantized; refused on INT4 / NVFP4) or default\n"
@@ -358,7 +363,7 @@ int generate_or_check(const std::vector<std::string>& args, bool check) {
   for (std::size_t i = 0; i < args.size(); ++i) {
     const std::string& a = args[i];
     if (a == "--direct-io" || a == "--buffered-io" || a == "--quiet" || a == "--no-metadata" || a == "--lora-strict" ||
-        a == "--bf16-fast") {
+        a == "--bf16-fast" || a == "--snapref-multi-character") {
       flags.emplace_back(a, "");
       continue;
     }
@@ -502,6 +507,11 @@ int generate_or_check(const std::vector<std::string>& args, bool check) {
       else if (f == "--snapref-mode") req.snapref.mode = v;
       else if (f == "--snapref-strength") req.snapref.strength = static_cast<float>(to_double(f, v));
       else if (f == "--snapref-fidelity") req.snapref.fidelity = static_cast<float>(to_double(f, v));
+      else if (f == "--snapref-character-strength") req.snapref.character_strength = to_double(f, v);
+      else if (f == "--snapref-style-strength") req.snapref.style_strength = to_double(f, v);
+      else if (f == "--snapref-style-share") req.snapref.style_share = to_double(f, v);
+      else if (f == "--snapref-mix-roles") req.snapref.mix_roles = v;
+      else if (f == "--snapref-multi-character") req.snapref.multi_character = true;
       else if (f == "--lora-placement") req.lora_placement = lora::parse_placement(v);
       else throw std::invalid_argument("unknown flag " + f);
     }

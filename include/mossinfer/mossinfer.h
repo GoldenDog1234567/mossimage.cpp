@@ -174,6 +174,8 @@ MOSSINFER_API const char* mi_last_error_message(void);
  * SnapRef request needs reference_images and supports runtime LoRAs, except edit adapters. Control and vision
  * references are incompatible with SnapRef. */
 #define MI_CAP_SNAPREF 0x2000000u
+/* SnapRef Moss 4.1: character_style and mix with independent branch strengths (536-byte mi_gen_params). */
+#define MI_CAP_SNAPREF_MIX 0x4000000u
 
 /* Bit set of MI_CAP_* features this build implements. */
 MOSSINFER_API uint32_t mi_capabilities(void);
@@ -702,12 +704,13 @@ typedef struct mi_gen_params {
   double vision_stop;
   /* Fields after the 464-byte layout (2.4, MI_CAP_SNAPREF). A SnapRef Moss TA adapter (safetensors) that reads the
    * request's reference_images with independent attention instead of the edit adapter's path. It needs at least one
-   * reference image; at most four, each fit within reference_max_edge. An active adapter cannot be combined with runtime
+   * reference image; at most four, each fit within reference_max_edge. An active adapter cannot be combined with edit
    * LoRAs, baked edit adapters, Control, vision references, a replacement time embedding or a separate SLG row.
    * uncond_skip_layers remains available. The file must exist. NULL or "" = none. */
   const char* snapref_adapter;
   /* The adapter's bank: "auto" (default: the adapter's own, "style" for a v4 style arm), "character", "style" or the
-   * embedded "multi" (at least two reference images). A bank the file does not carry fails mi_generate() with
+   * embedded "multi" (at least two reference images). MI_CAP_SNAPREF_MIX adds "character_style" (each image in both
+   * branches) and "mix" (see snapref_mix_roles). A bank the file does not carry fails mi_generate() with
    * MI_ERR_MODEL. NULL or "" = "auto". */
   const char* snapref_mode;
   /* The adapter's strength: finite and >= 0. Default 1 (as trained); 0 turns the adapter off (with nothing reading the
@@ -715,10 +718,22 @@ typedef struct mi_gen_params {
   double snapref_strength;
   /* [0, 1]: the share of the adapter applied to the positive CFG row only (1, the default) versus both rows (0). */
   double snapref_fidelity;
+  /* Fields after the 496-byte layout (MI_CAP_SNAPREF_MIX). In character_style and mix, independent linear
+   * multipliers of snapref_strength, each in [0, 2], default 1. Zero skips the branch. */
+  double snapref_character_strength;
+  double snapref_style_strength;
+  /* [-1, 1], default -1. Negative selects independent strengths. Otherwise the legacy style share replaces both
+   * multipliers with (1-share, share), or 1 for a sole populated role. */
+  double snapref_style_share;
+  /* Mix only: one comma-separated char, style or cs (both) per reference. NULL/empty: first char, rest style. */
+  const char* snapref_mix_roles;
+  /* 1 prefers the embedded multi bank for two or more character images, 0 (default) uses one identity. */
+  int32_t snapref_multi_character;
+  int32_t _reserved8;
 } mi_gen_params;
 
 /* Fills the first `struct_size` bytes of `params` with the defaults. struct_size is sizeof(mi_gen_params) of the
- * caller's header: 496 (2.4, with snapref_adapter .. snapref_fidelity), 464 (2.3), 448, 408, 376, 320 (the 1.0.0
+ * caller's header: 536 (SnapRef Mix), 496 (2.4, with snapref_adapter .. snapref_fidelity), 464 (2.3), 448, 408, 376, 320 (the 1.0.0
  * header), 240 (an earlier 0.2.0 header), or 168 for a program built against the 0.1.0 header (whose generations then
  * keep the 0.1.0 behaviour: save_metadata and include_prompts are 0). The fields after an older size keep their
  * defaults (for 320 bytes: no control adapter, accelerators off).

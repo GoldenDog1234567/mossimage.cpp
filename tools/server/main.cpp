@@ -159,7 +159,9 @@ constexpr std::pair<std::string_view, std::string_view> kGenerateRenames[] = {
     {"reference_max_edge", "references.max_edge"}, {".image_path", ".path"}, {"control_adapter", "control.adapter"},
     {"control_lora_strength", "control.lora_strength"},
     {"snapref_adapter", "snapref.adapter"}, {"snapref_mode", "snapref.mode"}, {"snapref_strength", "snapref.strength"},
-    {"snapref_fidelity", "snapref.fidelity"}};
+    {"snapref_fidelity", "snapref.fidelity"}, {"snapref_character_strength", "snapref.character_strength"},
+    {"snapref_style_strength", "snapref.style_strength"}, {"snapref_style_share", "snapref.style_share"},
+    {"snapref_mix_roles", "snapref.mix_roles"}, {"snapref_multi_character", "snapref.multi_character"}};
 
 // The component methods' parameters and methods (their params keep the C fields' names, control_images and
 // control_adapter included).
@@ -513,20 +515,23 @@ class Params {
     if (!have_images) throw RequestError("invalid_params", "\"" + k0 + ".images\" is required");
     return r;
   }
-  // `snapref`: {"adapter": path (required), "mode": "auto"|"character"|"style"|"multi"?, "strength": number >= 0?,
-  // "fidelity": number in [0, 1]?}. The adapter reads the `references` images (with its own attention).
+  // `snapref` reads the `references` images. Mixed readers have independent strengths and image assignments.
   struct SnapRef {
     std::string adapter;
     std::optional<std::string> mode;
     std::optional<double> strength;
     std::optional<double> fidelity;
+    std::optional<double> character_strength, style_strength, style_share;
+    std::string mix_roles;
+    bool multi_character = false;
   };
   std::optional<SnapRef> snapref(std::string_view key) const {
     const Value* v = find(key);
     if (v == nullptr) return std::nullopt;
     const std::string k0(key);
-    if (!v->is_object()) throw bad(key, "an object {\"adapter\", \"mode\"?, \"strength\"?, \"fidelity\"?}");
-    members(*v, k0, {"adapter", "mode", "strength", "fidelity"});
+    if (!v->is_object()) throw bad(key, "an object with an adapter path");
+    members(*v, k0, {"adapter", "mode", "strength", "fidelity", "character_strength", "style_strength", "style_share",
+                     "mix_roles", "multi_character"});
     SnapRef r;
     for (const auto& [k, m] : v->as_object()) {
       if (k == "adapter") {
@@ -545,6 +550,19 @@ class Params {
         const double d = numeric(m, k0 + ".strength");
         if (!(d >= 0)) throw bad(k0 + ".strength", "a number >= 0");
         r.strength = d;
+      } else if (k == "character_strength" || k == "style_strength") {
+        const double d = numeric(m, k0 + "." + k);
+        if (!(d >= 0 && d <= 2)) throw bad(k0 + "." + k, "a number from 0 to 2");
+        (k == "character_strength" ? r.character_strength : r.style_strength) = d;
+      } else if (k == "style_share") {
+        const double d = numeric(m, k0 + ".style_share");
+        if (!(d >= -1 && d <= 1)) throw bad(k0 + ".style_share", "a number from -1 to 1");
+        r.style_share = d;
+      } else if (k == "mix_roles") {
+        r.mix_roles = nonempty(m, k0 + ".mix_roles", "comma-separated char, style or cs roles");
+      } else if (k == "multi_character") {
+        if (!m.is_bool()) throw bad(k0 + ".multi_character", "a boolean");
+        r.multi_character = m.as_bool();
       } else {
         const double d = numeric(m, k0 + ".fidelity");
         if (!(d >= 0 && d <= 1)) throw bad(k0 + ".fidelity", "a number from 0 to 1");
@@ -862,6 +880,7 @@ class Server {
            ",\"vision_guidance\":" + tf(caps & MI_CAP_VISION_GUIDANCE) +
            ",\"bf16_fast\":" + tf(caps & MI_CAP_BF16_FAST) +
            ",\"snapref\":" + tf(caps & MI_CAP_SNAPREF) +
+           ",\"snapref_mix\":" + tf(caps & MI_CAP_SNAPREF_MIX) +
            ",\"mini_encoder\":" + tf(caps & MI_CAP_MINI_ENCODER) +
            "},\"values\":{" + values + "},\"probe\":{\"driver_cuda_version\":" +
            std::to_string(probe.driver_cuda_version) + ",\"runtime_cuda_version\":" + std::to_string(probe.runtime_cuda_version) +
@@ -1128,6 +1147,12 @@ class Server {
       }
       if (s->strength) g.snapref_strength = *s->strength;
       if (s->fidelity) g.snapref_fidelity = *s->fidelity;
+      if (s->character_strength) g.snapref_character_strength = *s->character_strength;
+      if (s->style_strength) g.snapref_style_strength = *s->style_strength;
+      if (s->style_share) g.snapref_style_share = *s->style_share;
+      w->snapref_mix_roles = std::move(s->mix_roles);
+      g.snapref_mix_roles = w->snapref_mix_roles.c_str();
+      g.snapref_multi_character = s->multi_character ? 1 : 0;
     }
     // Vision references: paths only, as references.
     if (auto r = p.vision_references("vision_references")) {
@@ -2532,7 +2557,7 @@ class Server {
     std::vector<mi_reference_image> references;  // points into reference_paths
     std::vector<std::string> vision_paths;
     std::vector<mi_reference_image> vision;      // points into vision_paths
-    std::string snapref_adapter, snapref_mode;
+    std::string snapref_adapter, snapref_mode, snapref_mix_roles;
     Job* job = nullptr;
     Output* out = nullptr;
     mi_engine* engine = nullptr;

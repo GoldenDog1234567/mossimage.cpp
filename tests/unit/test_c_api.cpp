@@ -98,7 +98,7 @@ TEST(CApi, VersionAndAbi) {
                                   MI_CAP_ACCEL | MI_CAP_PRELOAD | MI_CAP_RELEASE |
                                   MI_CAP_TE_HOST_PIN | MI_CAP_PROGRESS_FRACTION | MI_CAP_INSPECT | MI_CAP_COMPONENTS |
                                   MI_CAP_REFERENCE_IMAGES | MI_CAP_CHECK | MI_CAP_VISION_REFERENCES | MI_CAP_VISION_GUIDANCE |
-                                  MI_CAP_BF16_FAST | MI_CAP_MINI_ENCODER | MI_CAP_SNAPREF);
+                                  MI_CAP_BF16_FAST | MI_CAP_MINI_ENCODER | MI_CAP_SNAPREF | MI_CAP_SNAPREF_MIX);
   EXPECT_EQ(mi_capabilities() & MI_CAP_COMFYUI_MODELS, 0u);
   EXPECT_EQ(MI_CAP_PREVIEW | MI_CAP_COMFYUI_MODELS | MI_CAP_MODEL_FILES | MI_CAP_LORA | MI_CAP_TIERS | MI_CAP_SAMPLERS, 0x3fu);
   EXPECT_EQ(MI_CAP_IMAGE_INPUT, 0x40u);
@@ -119,6 +119,7 @@ TEST(CApi, VersionAndAbi) {
   EXPECT_EQ(MI_CAP_BF16_FAST, 0x800000u);
   EXPECT_EQ(MI_CAP_MINI_ENCODER, 0x1000000u);
   EXPECT_EQ(MI_CAP_SNAPREF, 0x2000000u);
+  EXPECT_EQ(MI_CAP_SNAPREF_MIX, 0x4000000u);
   EXPECT_STREQ(mi_status_string(MI_OK), "MI_OK");
   EXPECT_STREQ(mi_status_string(MI_CANCELLED), "MI_CANCELLED");
   EXPECT_STREQ(mi_status_string(MI_ERR_BUSY), "MI_ERR_BUSY");
@@ -398,7 +399,7 @@ TEST(CApi, OldStructSizes) {
   for (const std::size_t bad : {kGen01 - 8, kGen01 + 8, sizeof g - 8}) {
     g.struct_size = bad;
     EXPECT_EQ(mi_gen_params_validate(&g), MI_ERR_ABI_MISMATCH) << bad;
-    EXPECT_NE(last_error().find("168, 240, 320, 376, 408, 448, 464 or 496"), std::string::npos) << last_error();
+    EXPECT_NE(last_error().find("168, 240, 320, 376, 408, 448, 464, 496 or 536"), std::string::npos) << last_error();
   }
 
   mi_engine_params e;
@@ -1896,6 +1897,9 @@ TEST(CApi, SnapRefAndMiniEncoder) {
   mi_gen_params p = gen_defaults();
   EXPECT_EQ(p.snapref_strength, 1.0);
   EXPECT_EQ(p.snapref_fidelity, 1.0);
+  EXPECT_EQ(p.snapref_character_strength, 1.0);
+  EXPECT_EQ(p.snapref_style_strength, 1.0);
+  EXPECT_EQ(p.snapref_style_share, -1.0);
   p.prompt = "a detective";
   p.reference_images = &ref;
   p.reference_images_count = 1;
@@ -1919,6 +1923,45 @@ TEST(CApi, SnapRefAndMiniEncoder) {
   ASSERT_EQ(mi_gen_params_validate(&off), MI_OK) << last_error();
   EXPECT_FALSE(mi::api::to_request(off).snapref.enabled());
 
+  mi_gen_params mix = p;
+  const mi_reference_image images[] = {ref, ref, ref};
+  mix.reference_images = images;
+  mix.reference_images_count = 3;
+  mix.snapref_mode = "mix";
+  mix.snapref_mix_roles = "style,cs,char";
+  mix.snapref_character_strength = 0.5;
+  mix.snapref_style_strength = 2.0;
+  const auto resolve = [&] { return mi::api::to_request(mix).snapref.branches(mix.reference_images_count); };
+  auto branches = resolve();
+  ASSERT_EQ(branches.size(), 2u);
+  EXPECT_EQ(branches[0].images, (std::vector<std::size_t>{1, 2}));
+  EXPECT_EQ(branches[1].images, (std::vector<std::size_t>{0, 1}));
+  EXPECT_FLOAT_EQ(branches[0].strength, 0.3f);
+  EXPECT_FLOAT_EQ(branches[1].strength, 1.2f);
+  mix.snapref_style_share = 0.25;
+  branches = resolve();
+  ASSERT_EQ(branches.size(), 2u);
+  EXPECT_FLOAT_EQ(branches[0].strength, 0.45f);
+  EXPECT_FLOAT_EQ(branches[1].strength, 0.15f);
+  mix.snapref_mix_roles = "char,char,char";
+  branches = resolve();
+  ASSERT_EQ(branches.size(), 1u);
+  EXPECT_FLOAT_EQ(branches[0].strength, 0.6f);
+  mix.snapref_style_share = -1;
+  mix.snapref_character_strength = 0;
+  EXPECT_TRUE(resolve().empty());  // no style references
+  mix.snapref_mode = "character_style";
+  branches = resolve();
+  ASSERT_EQ(branches.size(), 1u);
+  EXPECT_EQ(branches[0].mode, "style");
+  EXPECT_EQ(branches[0].images.size(), 3u);
+  mix.snapref_style_strength = 0;
+  EXPECT_TRUE(resolve().empty());
+  mix.snapref_mode = "character";
+  branches = resolve();
+  ASSERT_EQ(branches.size(), 1u);
+  EXPECT_FLOAT_EQ(branches[0].strength, 0.6f);  // single modes ignore both gains
+
   const auto refused = [&](const char* what, auto&& change) {
     mi_gen_params g = p;
     change(g);
@@ -1931,6 +1974,12 @@ TEST(CApi, SnapRefAndMiniEncoder) {
   EXPECT_NE(refused("fidelity", [](mi_gen_params& g) { g.snapref_fidelity = 1.000000001; }).find("snapref_fidelity"),
             std::string::npos);
   EXPECT_NE(refused("multi", [](mi_gen_params& g) { g.snapref_mode = "multi"; }).find("at least two"), std::string::npos);
+  EXPECT_NE(refused("style", [](mi_gen_params& g) { g.snapref_style_strength = 2.000000001; }).find("snapref_style_strength"),
+            std::string::npos);
+  EXPECT_NE(refused("character", [](mi_gen_params& g) { g.snapref_character_strength = std::numeric_limits<double>::quiet_NaN(); })
+                .find("snapref_character_strength"), std::string::npos);
+  EXPECT_NE(refused("multi flag", [](mi_gen_params& g) { g.snapref_multi_character = -1; }).find("snapref_multi_character"),
+            std::string::npos);
   EXPECT_NE(refused("no references", [](mi_gen_params& g) { g.reference_images_count = 0; })
                 .find("SnapRef needs at least one reference image"),
             std::string::npos);
@@ -1957,8 +2006,17 @@ TEST(CApi, SnapRefAndMiniEncoder) {
   EXPECT_NE(last_error().find("snapref_adapter"), std::string::npos) << last_error();
   EXPECT_NE(last_error().find("file not found"), std::string::npos) << last_error();
 
-  // A caller using the immediately preceding ABI layout has no SnapRef fields.
+  // A 496-byte caller has the original SnapRef fields. Its unread suffix is deliberately poisoned.
   mi_gen_params old;
+  std::memset(&old, 0x5a, sizeof old);
+  ASSERT_EQ(mi_gen_params_init(&old, 496), MI_OK) << last_error();
+  EXPECT_EQ(reinterpret_cast<const unsigned char*>(&old)[496], 0x5a);
+  old.prompt = p.prompt;
+  old.snapref_adapter = p.snapref_adapter;
+  old.snapref_mode = "character";
+  old.reference_images = &ref;
+  old.reference_images_count = 1;
+  EXPECT_EQ(mi_gen_params_validate(&old), MI_OK) << last_error();
   std::memset(&old, 0x5a, sizeof old);
   ASSERT_EQ(mi_gen_params_init(&old, offsetof(mi_gen_params, snapref_adapter)), MI_OK) << last_error();
   EXPECT_EQ(reinterpret_cast<const unsigned char*>(&old)[old.struct_size], 0x5a);

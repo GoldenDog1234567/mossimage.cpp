@@ -787,13 +787,14 @@ void run_snapref_block(const BlockTensors& w, const FusedBlockBuffers& a, const 
       linear(out, in, dense);
     }
   };
-  const auto add = [&](const Tensor& out, const Tensor& base, const Tensor& in, SnapSite site) {
-    const auto& d = layer[static_cast<int>(site)];
-    const Tensor t = work.intermediate.slice0(0, in.dim(0));
+  const SnapRef* style = refs ? refs->style : nullptr;
+  const auto add = [&](const Tensor& out, const Tensor& base, const Tensor& in, SnapSite site, const SnapRef* second = nullptr) {
+    const auto& d = (second ? second->draw[bi] : layer)[static_cast<int>(site)];
+    const Tensor t = Tensor::view(work.intermediate.data, DType::kBF16, Device::kCUDA, {in.dim(0), d.a.dim(0)});
     const Tensor delta = Tensor::view(work.delta.data, DType::kBF16, Device::kCUDA, {in.dim(0), d.b.dim(0)});
     linear(t, in, d.a);
     linear(delta, t, d.b);
-    snap_add_projection(out, base, delta, delta_scale, stream);
+    snap_add_projection(out, base, delta, second ? second->adapter.scale() : delta_scale, stream);
   };
   const auto part = [&](int i) {
     Tensor t = Tensor::view(qkv.ptr<std::uint16_t>() + i * kD, DType::kBF16, Device::kCUDA, {m, kD});
@@ -810,12 +811,17 @@ void run_snapref_block(const BlockTensors& w, const FusedBlockBuffers& a, const 
   } else {
     project(lora::Site::kQkv, qkv, y, w.qkv, w.qkv8, w.qkv4, w.qkv_f16);
   }
-  Tensor draw_q;
+  Tensor draw_q, style_q;
   if (refs == nullptr) {
     for (int i = 0; i < 3; ++i) add(part(i), part(i), y, static_cast<SnapSite>(i));
   } else {
     draw_q = work.query.slice0(0, image_tokens);
     add(draw_q, part(0).slice0(0, image_tokens), y.slice0(0, image_tokens), SnapSite::kQ);
+    if (style) {
+      // Both deltas start from the unnormalized base query. The last GEMM reading y precedes this write.
+      style_q = y.slice0(0, image_tokens);
+      add(style_q, part(0).slice0(0, image_tokens), style_q, SnapSite::kQ, style);
+    }
   }
   kernels::fused::qk_norm_rope_moss(qkv, static_cast<int>(kH), w.q_norm, w.k_norm, rope, stream);
   if (run.kv_tap != nullptr) {
@@ -830,23 +836,32 @@ void run_snapref_block(const BlockTensors& w, const FusedBlockBuffers& a, const 
                                run.cu_seqlens, run.cu_seqlens, run.max_seqlen, kScale, quant.attn_workspace,
                                quant.attn_workspace_bytes, stream);
   }
-  Tensor read;
-  if (refs != nullptr) {
-    const Tensor q = heads(draw_q, 0);
+  const auto read_bank = [&](const SnapRef& bank, const Tensor& query, const Tensor& result) {
+    const Tensor q = heads(query, 0);
     kernels::rms_norm_moss(q, w.q_norm, q, stream);
     kernels::moss_rope_apply(q, rope.slice0(0, image_tokens), q, stream);
-    const auto n = refs->cache.tokens();
-    const Tensor kv = refs->cache.kv.slice0(bi, bi + 1).reshaped({n, 2 * kD});
-    const Tensor keys = refs->keys(kv, negative, stream);
-    read = work.extra.slice0(0, image_tokens);
-    attention::flash_fwd(q, heads(keys, 0), heads(kv, kD), heads(read, 0), work.cu_q, refs->cu_k,
+    const auto n = bank.cache.tokens();
+    const Tensor kv = bank.cache.kv.slice0(bi, bi + 1).reshaped({n, 2 * kD});
+    const Tensor keys = bank.keys(kv, negative, stream);
+    attention::flash_fwd(q, heads(keys, 0), heads(kv, kD), heads(result, 0), work.cu_q, bank.cu_k,
                          static_cast<int>(std::max(n, image_tokens)), false, kScale, a.lse, a.lse_bytes, stream);
-    snap_accumulate_read(attn.slice0(0, image_tokens), read, refs->lam.slice0(bi, bi + 1), refs->strength,
-                         negative ? 1.0f - refs->fidelity : 1.0f, stream);
+    snap_accumulate_read(attn.slice0(0, image_tokens), result, bank.lam.slice0(bi, bi + 1), bank.strength,
+                         negative ? 1.0f - bank.fidelity : 1.0f, stream);
+  };
+  Tensor read, style_read;
+  if (refs != nullptr) {
+    read = work.extra.slice0(0, image_tokens);
+    read_bank(*refs, draw_q, read);
+    if (style) {
+      // Base attention consumed QKV. Keep the second read here until its own O delta, before FFN reuse.
+      style_read = rows_of(a.big, 0, image_tokens, kD, 0, image_tokens);
+      read_bank(*style, style_q, style_read);
+    }
   }
   project(lora::Site::kO, y, attn, w.o, w.o8, w.o4, w.o_f16);
   if (refs == nullptr) add(y, y, attn, SnapSite::kO);
   else add(y.slice0(0, image_tokens), y.slice0(0, image_tokens), read, SnapSite::kO);
+  if (style) add(y.slice0(0, image_tokens), y.slice0(0, image_tokens), style_read, SnapSite::kO, style);
   kernels::gated_residual(x, y, vec(a.mod, 2), x, stream);
 
   kernels::rms_norm_modulate_moss(x, w.norm2, vec(a.mod, 4), vec(a.mod, 3), y, stream);

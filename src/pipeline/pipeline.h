@@ -202,7 +202,17 @@ struct Request {
     std::string mode = "auto";
     float strength = 1.0f;
     float fidelity = 1.0f;
+    double character_strength = 1.0, style_strength = 1.0, style_share = -1.0;
+    std::string mix_roles;  // comma-separated char, style or cs in reference order
+    bool multi_character = false;
+    struct Branch {
+      std::string mode;
+      float strength;
+      std::vector<std::size_t> images;
+    };
     bool enabled() const { return !adapter.empty() && strength != 0.0f; }
+    // Resolve before opening the adapter: disabled roles need neither a bank nor a prefill.
+    std::vector<Branch> branches(std::size_t count) const;
   } snapref;
 
   // Vision references (MI_CAP_VISION_REFERENCES): images the text encoder's vision tower puts at the start of the
@@ -522,6 +532,7 @@ struct Result {
     int prefills = 0;
     std::string encode_schedule;
     std::string snapref_bank;
+    std::vector<Request::SnapReference::Branch> snapref_branches;
     int cache_hits = 0;
   } references;
   std::vector<std::string> reference_warnings;

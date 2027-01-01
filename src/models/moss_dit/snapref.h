@@ -18,7 +18,7 @@ using SnapLayer = std::array<SnapDelta, static_cast<int>(SnapSite::kCount)>;
 
 class SnapAdapter {
  public:
-  SnapAdapter(const std::filesystem::path& path, std::string_view mode, std::size_t refs);
+  SnapAdapter(const std::filesystem::path& path, std::string_view mode, std::size_t refs, bool prefer_multi = false);
   int rank() const { return rank_; }
   int rope_step() const { return rope_step_; }
   float scale() const { return scale_; }
@@ -47,6 +47,9 @@ class SnapAdapter {
 struct SnapRef {
   struct Rotation { float cos[16], sin[16]; };
   explicit SnapRef(const SnapAdapter& source) : adapter(source) {}
+  // A second, independently normalized style read shares the first reader's block workspace.
+  const SnapRef* style = nullptr;
+  int work_rank() const { return style && style->adapter.rank() > adapter.rank() ? style->adapter.rank() : adapter.rank(); }
   static std::size_t cache_bytes(std::int64_t tokens, bool negative);
   void prepare(runtime::DeviceArena& arena, const RefKv& keys_values, int positive_length, int negative_length,
                bool rotate_negative, const std::atomic<bool>* cancel, cudaStream_t stream);

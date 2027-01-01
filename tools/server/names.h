@@ -118,7 +118,7 @@ inline constexpr Name<mi_step_cache> kStepCacheNames[] = {
 };
 
 // generate's `snapref.mode` (mi_gen_params.snapref_mode, a string: the adapter's bank).
-inline constexpr std::string_view kSnapRefModes[] = {"auto", "character", "style", "multi"};
+inline constexpr std::string_view kSnapRefModes[] = {"auto", "character", "style", "multi", "character_style", "mix"};
 
 // lora::placement_name()'s spellings.
 inline constexpr Name<mi_lora_placement> kLoraPlacementNames[] = {

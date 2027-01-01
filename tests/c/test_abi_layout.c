@@ -121,7 +121,7 @@ int main(void) {
   FIELD(mi_progress, fraction, 40);
   FIELD(mi_progress, eta_seconds, 48);
 
-  SIZE(mi_gen_params, 496);
+  SIZE(mi_gen_params, 536);
   FIELD(mi_gen_params, struct_size, 0);
   FIELD(mi_gen_params, prompt, 8);
   FIELD(mi_gen_params, negative_prompt, 16);
@@ -198,6 +198,12 @@ int main(void) {
   FIELD(mi_gen_params, snapref_mode, 472);
   FIELD(mi_gen_params, snapref_strength, 480);
   FIELD(mi_gen_params, snapref_fidelity, 488); /* the 2.4.0 layout ends here (496 bytes) */
+  FIELD(mi_gen_params, snapref_character_strength, 496);
+  FIELD(mi_gen_params, snapref_style_strength, 504);
+  FIELD(mi_gen_params, snapref_style_share, 512);
+  FIELD(mi_gen_params, snapref_mix_roles, 520);
+  FIELD(mi_gen_params, snapref_multi_character, 528);
+  FIELD(mi_gen_params, _reserved8, 532);
 
   SIZE(mi_reference_image, 24); /* array element without struct_size: frozen */
   FIELD(mi_reference_image, image, 0);

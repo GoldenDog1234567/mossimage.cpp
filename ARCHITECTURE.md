@@ -37,12 +37,20 @@ tokens, length limit, encoder weights and numerics. Vision placeholders can be i
 images. Check the [patch and grid identity](tests/unit/test_qwen35_vision.cpp), including a text-only run
 after a vision run. A partial cache file must never become visible to another process.
 
-Three inputs that look like reference images enter at different stages. [Vision](src/models/qwen35_vision/vision_encoder.h)
+Inputs that look like reference images enter at different stages. [Vision](src/models/qwen35_vision/vision_encoder.h)
 replaces prompt tokens. [Edit references](tests/unit/test_edit_references.cpp) prefill DiT keys and values.
 [Control](src/models/control/control.h) widens the input embedder and supplies clean latents, with zeros for
 absent or inactive channels as in training. Check the first step on either side of a window and the next
 request with the reference removed. For inpainting, [image and mask geometry](src/pipeline/pipeline_image.h)
 must stay aligned through resizing, binarization and projection to the latent grid.
+
+[SnapRef](src/models/moss_dit/snapref.h) shares the image inputs of edit references but has independent image-only
+attention. In mixed modes a shared image needs only one VAE encode, then a separate prefill for each bank. Both
+queries start from the unnormalized base query. Each bank has its own softmax and output delta; concatenating their
+keys or scaling a shared delta changes the computation. The host cache holds the ordered bank set before prompt
+rotation. Changing a nonzero gain can reuse it, but changing the active banks or their image assignments cannot.
+See `GpuProtocolTest.test_snapref_mixed_reads` in [the server tests](tests/server/test_protocol.py) with
+`MOSS_SNAPREF_V4` pointing to the adapter.
 
 ## Planning and memory
 

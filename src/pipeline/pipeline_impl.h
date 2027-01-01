@@ -84,6 +84,12 @@ inline std::size_t encode_need_of(int H, int W) {
   return latent_bytes_of(H, W) + flux2_vae_encoder::Flux2VaeEncoder::plan_min_memory(H, W).workspace_bytes;
 }
 
+struct SnapBank {
+  std::unique_ptr<moss_dit::SnapAdapter> adapter;
+  Request::SnapReference::Branch branch;
+  std::int64_t tokens = 0;
+};
+
 // The denoise phase's stack of one pass at height x width (denoise_stack_bytes): the refined texts, then the larger of
 // the refiner (its inputs and workspace) and the pass's buffers: the latents, a control adapter's input latents, a
 // latent preview's buffers, then the loop's own buffers and the forward for its largest row set. A pass starting from
@@ -101,7 +107,7 @@ struct DenoiseStack {
   // Reference images (0: none): their tokens and latents ([128, h, w] fp32 each, uploaded for the prefill).
   std::int64_t ref_tokens = 0;
   int ref_images = 0;
-  const moss_dit::SnapAdapter* snap = nullptr;
+  std::span<const SnapBank> snap;
   bool snap_negative_keys = false;
   bool snap_cached = false;
 };

@@ -151,7 +151,7 @@ MI_LAYOUT(mi_progress, step_seconds, 24);
 MI_LAYOUT(mi_progress, elapsed_seconds, 32);  // the 1.0.0 layout ends here (40 bytes)
 MI_LAYOUT(mi_progress, fraction, 40);
 MI_LAYOUT(mi_progress, eta_seconds, 48);
-static_assert(sizeof(mi_gen_params) == 496);
+static_assert(sizeof(mi_gen_params) == 536);
 MI_LAYOUT(mi_gen_params, struct_size, 0);
 MI_LAYOUT(mi_gen_params, prompt, 8);
 MI_LAYOUT(mi_gen_params, negative_prompt, 16);
@@ -228,6 +228,12 @@ MI_LAYOUT(mi_gen_params, snapref_adapter, 464);
 MI_LAYOUT(mi_gen_params, snapref_mode, 472);
 MI_LAYOUT(mi_gen_params, snapref_strength, 480);
 MI_LAYOUT(mi_gen_params, snapref_fidelity, 488);
+MI_LAYOUT(mi_gen_params, snapref_character_strength, 496);
+MI_LAYOUT(mi_gen_params, snapref_style_strength, 504);
+MI_LAYOUT(mi_gen_params, snapref_style_share, 512);
+MI_LAYOUT(mi_gen_params, snapref_mix_roles, 520);
+MI_LAYOUT(mi_gen_params, snapref_multi_character, 528);
+MI_LAYOUT(mi_gen_params, _reserved8, 532);
 static_assert(sizeof(mi_reference_image) == 24);  // array element: no struct_size, frozen
 MI_LAYOUT(mi_reference_image, image, 0);
 MI_LAYOUT(mi_reference_image, image_path, 8);
@@ -524,7 +530,8 @@ constexpr std::size_t kEngineParamsSizes[] = {offsetof(mi_engine_params, dit_fil
 constexpr std::size_t kGenParamsSizes[] = {offsetof(mi_gen_params, scheduler), offsetof(mi_gen_params, init_image),
                                             offsetof(mi_gen_params, control_adapter), offsetof(mi_gen_params, reference_images),
                                             offsetof(mi_gen_params, vision_images), offsetof(mi_gen_params, vision_start),
-                                            offsetof(mi_gen_params, snapref_adapter), sizeof(mi_gen_params)};
+                                            offsetof(mi_gen_params, snapref_adapter), offsetof(mi_gen_params, snapref_character_strength),
+                                            sizeof(mi_gen_params)};
 // Output structs that grew: mi_timings (0.1.0: 104 bytes, 1.0.0: 128), mi_probe_info (0.2.0: 576 bytes).
 constexpr std::size_t kTimingsSizes[] = {offsetof(mi_timings, vae_encoder_load_s), offsetof(mi_timings, lora_load_s),
                                          sizeof(mi_timings)};
@@ -655,6 +662,7 @@ void check_reserved(const mi_gen_params& p) {
   check_reserved(p._reserved4, "mi_gen_params._reserved4");
   check_reserved(p._reserved5, "mi_gen_params._reserved5");
   check_reserved(p._reserved6, "mi_gen_params._reserved6");
+  check_reserved(p._reserved8, "mi_gen_params._reserved8");
 }
 
 // Versioned structs: `known` lists every size the struct has had (ABI 1: it only grows at the end).
@@ -716,6 +724,8 @@ mi_gen_params gen_params_defaults(std::size_t size = sizeof(mi_gen_params)) {
   p.vision_stop = 1.0;
   p.snapref_strength = 1.0;
   p.snapref_fidelity = 1.0;
+  p.snapref_character_strength = p.snapref_style_strength = 1.0;
+  p.snapref_style_share = -1.0;
   p.hires_strength = 0.45;
   p.mask_encoding = MI_MASK_U8;
   p.resize = MI_RESIZE_CROP;
@@ -909,7 +919,7 @@ uint32_t mi_capabilities(void) {
          MI_CAP_DISTILL | MI_CAP_SYSTEM_CUDA | MI_CAP_CONTROL | MI_CAP_ACCEL | MI_CAP_PRELOAD | MI_CAP_RELEASE |
          MI_CAP_TE_HOST_PIN | MI_CAP_PROGRESS_FRACTION | MI_CAP_INSPECT |
          MI_CAP_COMPONENTS | MI_CAP_REFERENCE_IMAGES | MI_CAP_CHECK | MI_CAP_VISION_REFERENCES |
-         MI_CAP_VISION_GUIDANCE | MI_CAP_BF16_FAST | MI_CAP_MINI_ENCODER | MI_CAP_SNAPREF;
+         MI_CAP_VISION_GUIDANCE | MI_CAP_BF16_FAST | MI_CAP_MINI_ENCODER | MI_CAP_SNAPREF | MI_CAP_SNAPREF_MIX;
 }
 
 mi_status mi_probe(mi_probe_info* info) {

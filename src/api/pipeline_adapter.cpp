@@ -560,13 +560,7 @@ pipeline::Request to_request(const mi_gen_params& p, fs::path* distill_time_embe
   // SnapRef uses reference_images, retaining alpha like the CLI. The pipeline checks compatibility with the
   // other generation options and, when it opens the adapter, whether the requested bank is available.
   if (given(p.snapref_adapter)) q.snapref.adapter = existing_file(p.snapref_adapter, "snapref_adapter");
-  if (given(p.snapref_mode)) {
-    const std::string_view mode = p.snapref_mode;
-    if (mode != "auto" && mode != "character" && mode != "style" && mode != "multi") {
-      throw std::invalid_argument("snapref_mode must be \"auto\", \"character\", \"style\" or \"multi\".");
-    }
-    q.snapref.mode = mode;
-  }
+  if (given(p.snapref_mode)) q.snapref.mode = p.snapref_mode;
   if (!(p.snapref_strength >= 0 && p.snapref_strength <= FLT_MAX)) {
     throw std::invalid_argument("snapref_strength must be finite, nonnegative and representable as a float.");
   }
@@ -575,9 +569,14 @@ pipeline::Request to_request(const mi_gen_params& p, fs::path* distill_time_embe
   }
   q.snapref.strength = static_cast<float>(p.snapref_strength);
   q.snapref.fidelity = static_cast<float>(p.snapref_fidelity);
-  if (q.snapref.enabled() && q.snapref.mode == "multi" && p.reference_images_count < 2) {
-    throw std::invalid_argument("SnapRef multi needs at least two reference images.");
+  q.snapref.character_strength = p.snapref_character_strength;
+  q.snapref.style_strength = p.snapref_style_strength;
+  q.snapref.style_share = p.snapref_style_share;
+  if (given(p.snapref_mix_roles)) q.snapref.mix_roles = p.snapref_mix_roles;
+  if (p.snapref_multi_character != 0 && p.snapref_multi_character != 1) {
+    throw std::invalid_argument("snapref_multi_character must be 0 or 1.");
   }
+  q.snapref.multi_character = p.snapref_multi_character != 0;
 
   // Reference images: pixels (copied) or files, in order. Validation without decoding uses a 16x16 stand-in for
   // files; the pipeline checks the real image sizes and token limit when it plans the job.

@@ -1372,7 +1372,7 @@ std::size_t MossDit::forward_stack_bytes(std::int64_t height, std::int64_t width
       lora_ != nullptr ? compute_config(quant_, config_.attention, int4_route_, lora_, fp16_2lvl_) : config_;
   const FusedRouteSnapshot* route = request_route_ ? &*request_route_ : nullptr;
   return workspace_bytes(height, width, text_lengths, path_, config, route, refs_ != nullptr ? refs_->tokens() : 0,
-                         snapref_ != nullptr ? snapref_->adapter.rank() : 0) +
+                         snapref_ != nullptr ? snapref_->work_rank() : 0) +
          blocks_->buffer_bytes();
 }
 
@@ -1535,7 +1535,7 @@ void MossDit::forward(const Tensor& latents, float timestep, std::span<const Row
   }
   std::optional<SnapWork> snap_work;
   if (snapref_ != nullptr) {
-    snap_work.emplace(arena_, hw + *std::max_element(lengths.begin(), lengths.end()), snapref_->adapter.rank(), false);
+    snap_work.emplace(arena_, hw + *std::max_element(lengths.begin(), lengths.end()), snapref_->work_rank(), false);
     const std::int32_t cu[] = {0, static_cast<std::int32_t>(hw)};
     write_params(snap_work->cu_q.data, cu, sizeof(cu), stream);
   }

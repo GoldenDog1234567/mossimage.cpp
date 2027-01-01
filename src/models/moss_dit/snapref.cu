@@ -115,13 +115,14 @@ __global__ void rotate(bf16* kv, bf16* scratch, std::int64_t n, SnapRef::Rotatio
 
 }  // namespace
 
-SnapAdapter::SnapAdapter(const std::filesystem::path& path, std::string_view mode, std::size_t refs)
+SnapAdapter::SnapAdapter(const std::filesystem::path& path, std::string_view mode, std::size_t refs, bool prefer_multi)
     : file_(path), mapped_(path) {
   const auto fmt = file_.metadata().find("snapref");
   if (fmt == file_.metadata().end()) throw weights::FormatError(path, "", "missing SnapRef Moss metadata");
   const auto header = json::parse(fmt->second, {.max_values = 4096});
   const bool style = header.find("arm") != nullptr && header.at("arm").as_string() == "v4_style";
   mode_ = mode == "auto" ? style ? "style" : "character" : std::string(mode);
+  if (prefer_multi && mode_ == "character" && refs >= 2 && header.find("multi")) mode_ = "multi";
   if ((mode_ == "style" && !style) || (mode_ == "multi" && (refs < 2 || header.find("multi") == nullptr)) ||
       (mode_ != "style" && mode_ != "character" && mode_ != "multi")) {
     throw weights::FormatError(path, "", "SnapRef mode needs a compatible bank; multi needs at least two references");
