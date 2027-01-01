@@ -526,6 +526,7 @@ int main(void) {
   check("MI_CHECK_TEXT_NOTES", MI_CHECK_TEXT_NOTES, 5);
   check("MI_ATTENTION_Q8_FP8_F32ACC", MI_ATTENTION_Q8_FP8_F32ACC, 5);
   check("MI_ATTENTION_Q8_DP4A", MI_ATTENTION_Q8_DP4A, 6);
+  check("MI_ATTENTION_Q8_DP4A_GUARDED", MI_ATTENTION_Q8_DP4A_GUARDED, 7);
 
   printf("%s: C struct layouts %s the frozen ABI %d table\n", failures ? "FAIL" : "ok",
          failures ? "differ from" : "match", MI_ABI_VERSION);

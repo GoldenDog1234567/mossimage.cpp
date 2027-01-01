@@ -292,6 +292,7 @@ typedef enum mi_attention {
   MI_ATTENTION_Q8_FP8 = 4,
   MI_ATTENTION_Q8_FP8_F32ACC = 5,
   MI_ATTENTION_Q8_DP4A = 6, /* Pascal sm_61/62 only: INT8 QK, FP32 softmax and P·V; opt in on HIGH or TURBO */
+  MI_ATTENTION_Q8_DP4A_GUARDED = 7, /* same devices; exact at high noise and during reference prefill */
   MI_ATTENTION_MAX_ENUM = 0x7fffffff
 } mi_attention;
 

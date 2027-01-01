@@ -411,7 +411,8 @@ class CpuProtocolTest(ProtocolTestBase):
             r = self.server.call("load", {"model": missing, "tier": tier}, id="t%d" % i)
             self.assertError(r, "invalid_argument", "t%d" % i)
             self.assertIn("not found", r["error"]["message"])
-        for i, att in enumerate(("default", "exact", "q8_fp16", "q8_fp16_f32acc", "q8_fp8", "q8_fp8_f32acc", "q8_dp4a")):
+        for i, att in enumerate(("default", "exact", "q8_fp16", "q8_fp16_f32acc", "q8_fp8", "q8_fp8_f32acc",
+                                 "q8_dp4a", "q8_dp4a_guarded")):
             r = self.server.call("load", {"model": missing, "tier": "high", "attention": att, "lora_strict": True},
                                  id="a%d" % i)
             self.assertError(r, "invalid_argument", "a%d" % i)

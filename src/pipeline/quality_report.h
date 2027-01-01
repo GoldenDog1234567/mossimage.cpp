@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "models/moss_dit/dp4a_guard.h"
 #include "models/qwen35_text/quant_text_model.h"
 #include "planner/planner.h"
 
@@ -47,7 +48,8 @@ struct RunConfig {
 //   "w4a4" kernels::quant4::kInt4NumericsVersion: when the DiT is INT4 (W4A4);
 //   "nvfp4" kernels::nvfp4::kNvfp4NumericsVersion: when the DiT is NVFP4;
 //   "te_w4a8" kernels::quant::kGroupedDecodeVersion: when the TE is W4A8;
-//   "attention_q8" attention_q8::kNumericsVersion: when the attention is not exact.
+//   "attention_q8" attention_q8::kDp4aNumericsVersion for Pascal DP4A, kNumericsVersion for other 8-bit modes.
+//   "dp4a_guard" timestep policy version for guarded Pascal attention only.
 using EngineNumerics = std::vector<std::pair<std::string, std::uint64_t>>;
 EngineNumerics engine_numerics(const RunConfig& c);  // with the version of the cuBLASLt copy this process uses
 EngineNumerics engine_numerics(const RunConfig& c, std::uint64_t cublaslt_version);  // pure
@@ -65,6 +67,7 @@ struct QualityReport {
   std::uint64_t dit_bytes = 0;  // its total size
   std::filesystem::path te;     // the separately loaded TE; empty when bf16 from the bundle
   std::uint64_t te_bytes = 0;
+  moss_dit::Dp4aGuardStats dp4a_guard;
 };
 std::string quality_report_json(const QualityReport& r);
 

@@ -66,7 +66,12 @@ EngineNumerics engine_numerics(const RunConfig& c, std::uint64_t cublaslt_versio
   if (c.dit == Precision::kInt4) n.emplace_back("w4a4", kernels::quant4::kInt4NumericsVersion);
   if (c.dit == Precision::kNvfp4) n.emplace_back("nvfp4", kernels::nvfp4::kNvfp4NumericsVersion);
   if (c.te == TePrecision::kW4A8) n.emplace_back("te_w4a8", kernels::quant::kGroupedDecodeVersion);
-  if (planner::is_q8(c.attention)) n.emplace_back("attention_q8", attention_q8::kNumericsVersion);
+  if (planner::is_q8(c.attention)) {
+    const bool guarded = c.attention == planner::AttentionMode::kQ8Dp4aGuarded;
+    const bool dp4a = guarded || c.attention == planner::AttentionMode::kQ8Dp4a;
+    n.emplace_back("attention_q8", dp4a ? attention_q8::kDp4aNumericsVersion : attention_q8::kNumericsVersion);
+    if (guarded) n.emplace_back("dp4a_guard", moss_dit::kDp4aGuardNumericsVersion);
+  }
   std::sort(n.begin(), n.end());
   return n;
 }
@@ -87,6 +92,13 @@ std::string quality_report_json(const QualityReport& r) {
     return "{\"path\": " + json_escape(util::path_utf8(p)) + ", \"bytes\": " + std::to_string(bytes) + "}";
   };
   const RunConfig& c = r.config;
+  std::string guard;
+  if (c.attention == planner::AttentionMode::kQ8Dp4aGuarded) {
+    guard = ", \"dp4a_guard\": {\"exact_from_timestep\": " +
+            std::to_string(moss_dit::dp4a_guard_timestep(c.dit == planner::Precision::kInt4)) +
+            ", \"exact_calls\": " + std::to_string(r.dp4a_guard.exact_calls) +
+            ", \"dp4a_calls\": " + std::to_string(r.dp4a_guard.dp4a_calls) + "}";
+  }
   const backend::CublasLtStatus lt = backend::cublaslt_status();
   const std::string cublaslt = lt.ok ? "{\"source\": " + json_escape(lt.info.source) + ", \"version\": " +
                                            std::to_string(lt.info.version) + ", \"path\": " + json_escape(lt.info.path) + "}"
@@ -94,7 +106,7 @@ std::string quality_report_json(const QualityReport& r) {
   return "{\"tier\": \"" + std::string(planner::tier_name(r.tier)) + "\", \"config\": {\"dit_precision\": \"" +
          std::string(precision_token(c.dit)) + "\", \"attention\": \"" + planner::attention_name(c.attention) +
          "\", \"te_precision\": \"" + std::string(precision_token(c.te)) + "\", \"lora\": \"" + (c.lora ? "active" : "none") +
-         "\"}, \"numerics\": " + numerics_json(engine_numerics(c, lt.ok ? lt.info.version : 0)) +
+         "\"}" + guard + ", \"numerics\": " + numerics_json(engine_numerics(c, lt.ok ? lt.info.version : 0)) +
          ", \"cublaslt\": " + cublaslt + ", \"gpu_arch\": " + json_escape(r.gpu_arch) +
          ", \"dit\": " + component(r.dit, r.dit_bytes) + ", \"te\": " + component(r.te, r.te_bytes) + "}";
 }

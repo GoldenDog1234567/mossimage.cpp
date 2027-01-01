@@ -98,10 +98,12 @@ std::size_t denoise_workspace_bytes(std::int64_t height, std::int64_t width, std
 // call's prediction is guide_prediction() of the DiT rows. All work is on `stream`, scratch on the arena stack
 // (released on return). Returns the number of steps run (< schedule.num_steps() iff the callback cancelled).
 // plain_text: the refined prompt without the vision references, required iff guidance.vision_plain.
+// guard: optional request accumulator for completed guarded DiT forwards, including correctors.
 // Throws std::invalid_argument.
 int denoise(moss_dit::MossDit& dit, runtime::DeviceArena& arena, const Tensor& cond_text, const Tensor& uncond_text,
             const Schedule& schedule, const Guidance& guidance, SamplerKind sampler, const SamplerOptions& options,
-            const Tensor& latents, cudaStream_t stream, const StepCallback& on_step = {}, const Tensor& plain_text = {});
+            const Tensor& latents, cudaStream_t stream, const StepCallback& on_step = {}, const Tensor& plain_text = {},
+            moss_dit::Dp4aGuardStats* guard = nullptr);
 
 // The deterministic samplers with default options; throws std::invalid_argument for a stochastic or the dataspace
 // sampler (they need a seed or parameters).

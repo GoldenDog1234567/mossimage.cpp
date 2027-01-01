@@ -72,7 +72,8 @@ std::size_t denoise_workspace_bytes(std::int64_t height, std::int64_t width, std
 
 int denoise(moss_dit::MossDit& dit, runtime::DeviceArena& arena, const Tensor& cond_text, const Tensor& uncond_text,
             const Schedule& schedule, const Guidance& guidance, SamplerKind sampler, const SamplerOptions& options,
-            const Tensor& latents, cudaStream_t stream, const StepCallback& on_step, const Tensor& plain_text) {
+            const Tensor& latents, cudaStream_t stream, const StepCallback& on_step, const Tensor& plain_text,
+            moss_dit::Dp4aGuardStats* guard) {
   using Clock = std::chrono::steady_clock;
   check_latent(latents, "latents");
   const std::int64_t h = latents.dim(1), w = latents.dim(2);
@@ -126,7 +127,7 @@ int denoise(moss_dit::MossDit& dit, runtime::DeviceArena& arena, const Tensor& c
       outs[n++] = v_plain;
     }
     if (auto* cache = dit.step_cache()) cache->set_step(call.step);
-    dit.forward(x, call.timestep, std::span<const moss_dit::Row>(rows, n), std::span<const Tensor>(outs, n), s);
+    dit.forward(x, call.timestep, std::span<const moss_dit::Row>(rows, n), std::span<const Tensor>(outs, n), s, {}, guard);
     if (both) cfg_combine(v_cond, v_plain, static_cast<float>(wv), v_cond, s);  // plain + w * (cond - plain)
 
     guide_prediction(driver.prediction(), x, call.sigma, v_cond, v_uncond, v_slg, cfg, static_cast<float>(guidance.cfg),

@@ -170,7 +170,8 @@ DitIoDecision choose_dit_load_io(const DitIoInputs& in) {
 namespace {
 
 // The enums share their order (static_asserts): planner / moss_dit attention modes.
-static_assert(static_cast<int>(planner::AttentionMode::kQ8Dp4a) == static_cast<int>(moss_dit::AttentionMode::kQ8Dp4a) &&
+static_assert(static_cast<int>(planner::AttentionMode::kQ8Dp4aGuarded) == static_cast<int>(moss_dit::AttentionMode::kQ8Dp4aGuarded) &&
+              static_cast<int>(planner::AttentionMode::kQ8Dp4a) == static_cast<int>(moss_dit::AttentionMode::kQ8Dp4a) &&
               static_cast<int>(planner::AttentionMode::kQ8Fp8F32Acc) == static_cast<int>(moss_dit::AttentionMode::kQ8Fp8F32Acc) &&
               static_cast<int>(planner::AttentionMode::kQ8Fp16) == static_cast<int>(moss_dit::AttentionMode::kQ8Fp16) &&
               static_cast<int>(planner::AttentionMode::kExact) == 0 && static_cast<int>(moss_dit::AttentionMode::kExact) == 0);
@@ -1155,7 +1156,7 @@ Pipeline::Impl::CallModels Pipeline::Impl::setup_models(const Request& req, Resu
     // Quality tier from what is loaded, before anything heavy (its refusals throw std::invalid_argument here, ahead of
     // the LoRA files too). The lossy accelerators are an explicit speed opt-in: the tier is resolved without them.
     const std::filesystem::path te_file = tes.model ? tes.path : std::filesystem::path();
-    // Pre-Ampere: unset attention resolves to exact. Pascal's q8_dp4a and Turing's q8_fp16 require explicit opt-in;
+    // Pre-Ampere: unset attention resolves to exact. Pascal's DP4A modes and Turing's q8_fp16 require explicit opt-in;
     // Volta has no 8-bit attention kernel. Keyed on the device: an sm_80+ build without its kernels (MOSSINFER_ONLY)
     // still refuses, as before.
     const bool exact_when_no_q8 = kernels::sm75::fp16_weights();
@@ -2713,7 +2714,8 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
     int run = 0;
     try {
       sampler_options.seed = r.seed;
-      run = denoise(*m.dit, *m.arena, ref_c, ref_u, sched, g, req.sampler, sampler_options, latents, stream, on_step, ref_p);
+      run = denoise(*m.dit, *m.arena, ref_c, ref_u, sched, g, req.sampler, sampler_options, latents, stream, on_step, ref_p,
+                    &r.quality.dp4a_guard);
     } catch (const moss_dit::Cancelled&) {
       // Inside a step's forward, before its update: the latents are those after the last finished step.
       r.cancelled = true;

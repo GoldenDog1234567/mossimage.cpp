@@ -1180,6 +1180,13 @@ TEST(Planner, Int8DitKeepsMoreBlocksResidentAndCostsLess) {
   const mi::json::Value doc = mi::json::parse(q8.to_json());
   EXPECT_EQ(doc.at("dit").at("precision").as_string(), "int8");
   EXPECT_EQ(doc.at("dit").at("attention").as_string(), "q8_fp8");
+  // An arbitrary schedule can stay above the guard on every forward.
+  in.attention = AttentionMode::kQ8Dp4aGuarded;
+  const ExecutionPlan guarded = plan(in);
+  EXPECT_EQ(guarded.dit.attention, AttentionMode::kQ8Dp4aGuarded);
+  EXPECT_EQ(guarded.dit.compute_s, int8.dit.compute_s);
+  in.attention = AttentionMode::kQ8Dp4a;
+  EXPECT_LT(plan(in).dit.compute_s, guarded.dit.compute_s);
   // The bf16 bundle's plan is unchanged by the P6 fields (AC11: same residency and estimates as before).
   const mi::json::Value bdoc = mi::json::parse(bf16.to_json());
   EXPECT_EQ(bdoc.at("dit").at("precision").as_string(), "bf16");
@@ -1355,7 +1362,8 @@ TEST(Planner, Nvfp4DitCostsByFraction) {
 TEST(Planner, TierAndAttentionNames) {
   for (const Tier t : {Tier::kReference, Tier::kHigh, Tier::kTurbo}) EXPECT_EQ(parse_tier(tier_name(t)), t);
   for (const AttentionMode a : {AttentionMode::kExact, AttentionMode::kQ8Fp16, AttentionMode::kQ8Fp16F32Acc,
-                                AttentionMode::kQ8Fp8, AttentionMode::kQ8Fp8F32Acc, AttentionMode::kQ8Dp4a}) {
+                                AttentionMode::kQ8Fp8, AttentionMode::kQ8Fp8F32Acc, AttentionMode::kQ8Dp4a,
+                                AttentionMode::kQ8Dp4aGuarded}) {
     EXPECT_EQ(parse_attention(attention_name(a)), a);
   }
   EXPECT_EQ(parse_attention("q8"), AttentionMode::kQ8Fp8);
@@ -1376,13 +1384,17 @@ TEST(Planner, ResolveTier) {
   const auto no_fp8 = [](AttentionMode a) { return a == AttentionMode::kExact || a == AttentionMode::kQ8Fp16 ||
                                                    a == AttentionMode::kQ8Fp16F32Acc; };  // sm_80 / sm_86
   using O = std::optional<AttentionMode>;
-  const auto pascal = [](AttentionMode a) { return a == AttentionMode::kExact || a == AttentionMode::kQ8Dp4a; };
+  const auto pascal = [](AttentionMode a) {
+    return a == AttentionMode::kExact || a == AttentionMode::kQ8Dp4a || a == AttentionMode::kQ8Dp4aGuarded;
+  };
   EXPECT_EQ(resolve_tier(Tier::kHigh, O{}, Precision::kInt8, pascal, false, false, true).attention, AttentionMode::kExact);
-  for (const auto& [tier, precision] : {std::pair{Tier::kHigh, Precision::kInt8}, std::pair{Tier::kTurbo, Precision::kInt4}}) {
-    EXPECT_EQ(resolve_tier(tier, AttentionMode::kQ8Dp4a, precision, pascal).attention, AttentionMode::kQ8Dp4a);
-    EXPECT_THROW(resolve_tier(tier, AttentionMode::kQ8Dp4a, precision, no_q8), std::invalid_argument);
+  for (const auto mode : {AttentionMode::kQ8Dp4a, AttentionMode::kQ8Dp4aGuarded}) {
+    for (const auto& [tier, precision] : {std::pair{Tier::kHigh, Precision::kInt8}, std::pair{Tier::kTurbo, Precision::kInt4}}) {
+      EXPECT_EQ(resolve_tier(tier, mode, precision, pascal).attention, mode);
+      EXPECT_THROW(resolve_tier(tier, mode, precision, no_q8), std::invalid_argument);
+    }
+    EXPECT_THROW(resolve_tier(Tier::kReference, mode, Precision::kBf16, pascal), std::invalid_argument);
   }
-  EXPECT_THROW(resolve_tier(Tier::kReference, AttentionMode::kQ8Dp4a, Precision::kBf16, pascal), std::invalid_argument);
   // Reference: bf16 GEMMs, exact attention.
   TierDecision d = resolve_tier(Tier::kReference, O{}, Precision::kBf16, all);
   EXPECT_EQ(d.tier, Tier::kReference);

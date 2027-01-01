@@ -48,6 +48,7 @@ attention_q8::Variant variant_of(AttentionMode m) {
     case AttentionMode::kQ8Fp16: return attention_q8::Variant::kInt8Fp16;
     case AttentionMode::kQ8Fp16F32Acc: return attention_q8::Variant::kInt8Fp16F32Acc;
     case AttentionMode::kQ8Fp8F32Acc: return attention_q8::Variant::kInt8Fp8F32Acc;
+    case AttentionMode::kQ8Dp4aGuarded:  // same capability check and worst-case workspace
     case AttentionMode::kQ8Dp4a: return attention_q8::Variant::kInt8Dp4a;
     default: return attention_q8::Variant::kInt8Fp8;
   }
@@ -60,7 +61,8 @@ attention_q8::Options q8_options(AttentionMode m) {
 }
 
 constexpr AttentionMode kModes[] = {AttentionMode::kExact, AttentionMode::kQ8Fp16, AttentionMode::kQ8Fp16F32Acc,
-                                    AttentionMode::kQ8Fp8, AttentionMode::kQ8Fp8F32Acc, AttentionMode::kQ8Dp4a};
+                                    AttentionMode::kQ8Fp8, AttentionMode::kQ8Fp8F32Acc, AttentionMode::kQ8Dp4a,
+                                    AttentionMode::kQ8Dp4aGuarded};
 
 Tensor rows_of(const Tensor& buf, std::int64_t offset, std::int64_t rows, std::int64_t cols, std::int64_t t0,
                std::int64_t t1) {
@@ -201,6 +203,7 @@ const char* attention_mode_name(AttentionMode m) {
     case AttentionMode::kQ8Fp8: return "q8_fp8";
     case AttentionMode::kQ8Fp8F32Acc: return "q8_fp8_f32acc";
     case AttentionMode::kQ8Dp4a: return "q8_dp4a";
+    case AttentionMode::kQ8Dp4aGuarded: return "q8_dp4a_guarded";
   }
   return "?";
 }
@@ -211,7 +214,7 @@ AttentionMode parse_attention_mode(std::string_view name) {
     if (name == attention_mode_name(m)) return m;
   }
   throw std::invalid_argument("attention must be exact, q8 (= q8_fp8), q8_fp16, q8_fp16_f32acc, q8_fp8, "
-                              "q8_fp8_f32acc or q8_dp4a, got \"" + std::string(name) + "\"");
+                              "q8_fp8_f32acc, q8_dp4a or q8_dp4a_guarded, got \"" + std::string(name) + "\"");
 }
 
 bool attention_supported(AttentionMode m) { return m == AttentionMode::kExact || attention_q8::supported(variant_of(m)); }
