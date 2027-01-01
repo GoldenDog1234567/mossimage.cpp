@@ -200,6 +200,7 @@ pipeline::SessionOptions to_session_options(const mi_session_params& p, pipeline
 
 pipeline::RunSpec to_run_spec(const mi_run_params& p, const pipeline::SessionOptions& options) {
   check_reserved(p._reserved0, "mi_run_params._reserved0");
+  check_reserved(p._reserved1, "mi_run_params._reserved1");
   pipeline::RunSpec s;
   switch (p.guidance) {
     case MI_GUIDANCE_HOST: s.guidance = pipeline::GuidanceMode::kHost; break;
@@ -287,6 +288,7 @@ pipeline::RunSpec to_run_spec(const mi_run_params& p, const pipeline::SessionOpt
   g.cfg_truncation = p.cfg_truncation;
   g.step_cache = p.step_cache;
   g.step_cache_threshold = threshold;
+  g.step_cache_full_interval = p.step_cache_full_interval;
   const pipeline::Request q = to_request(g, nullptr, true, false);
 
   s.width = q.width;
@@ -308,6 +310,7 @@ pipeline::RunSpec to_run_spec(const mi_run_params& p, const pipeline::SessionOpt
   s.control_resize = q.resize;
   s.step_cache = q.accel.step_cache;
   s.step_cache_threshold = threshold;
+  s.step_cache_full_interval = q.accel.step_cache_full_interval;
   pipeline::Session::validate(s, options);
   return s;
 }
@@ -386,6 +389,7 @@ Generation to_generation(pipeline::RunResult& run, const std::filesystem::path& 
   q.resize = s.control_resize;
   q.accel.cfg_truncation = s.cfg_truncation;
   q.accel.step_cache = s.step_cache;
+  q.accel.step_cache_full_interval = s.step_cache_full_interval;
   if (s.step_cache != pipeline::accel::StepCacheKind::kOff) q.accel.step_cache_threshold = s.step_cache_threshold;
   q.save_metadata = false;
   Generation g = to_generation(q, run.result, false);

@@ -66,10 +66,13 @@ int main(void) {
          "mi_session_params_init");
   expect(mi_text_params_init(&tp, sizeof tp) == MI_OK && tp.struct_size == 32 && tp.max_sequence_length == 4096,
          "mi_text_params_init");
-  expect(mi_run_params_init(&rp, sizeof rp) == MI_OK && rp.struct_size == 208 && rp.width == 1024 &&
+  expect(mi_run_params_init(&rp, sizeof rp) == MI_OK && rp.struct_size == 216 && rp.width == 1024 &&
              rp.steps == MI_DEFAULT_STEPS && rp.guidance == MI_GUIDANCE_HOST && rp.output == MI_STEP_OUTPUT_ROWS &&
-             rp.cfg == 3.0 && rp.shift == 5.0 && rp.step_cache == MI_STEP_CACHE_OFF,
+             rp.cfg == 3.0 && rp.shift == 5.0 && rp.step_cache == MI_STEP_CACHE_OFF && rp.step_cache_full_interval == 0,
          "mi_run_params_init");
+  rp.step_cache_full_interval = -1;
+  expect(mi_run_params_init(&rp, 208) == MI_OK && rp.struct_size == 208 && rp.step_cache_full_interval == -1,
+         "mi_run_params_init honors the old 208-byte prefix");
   expect(mi_step_params_init(&st, sizeof st) == MI_OK && st.struct_size == 592 && st.step == -1, "mi_step_params_init");
   expect(mi_session_params_init(&sp, 40) == MI_ERR_ABI_MISMATCH, "mi_session_params: unknown size");
   expect(mi_run_params_init(&rp, 200) == MI_ERR_ABI_MISMATCH, "mi_run_params: unknown size");

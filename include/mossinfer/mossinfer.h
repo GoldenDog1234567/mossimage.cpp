@@ -178,6 +178,8 @@ MOSSINFER_API const char* mi_last_error_message(void);
 #define MI_CAP_SNAPREF_MIX 0x4000000u
 /* mi_engine_model_cache_json(): model weights currently retained in host and device memory. */
 #define MI_CAP_MODEL_CACHE 0x8000000u
+/* Periodic full evaluations with First-Block Cache (mi_gen_params and mi_run_params). */
+#define MI_CAP_STEP_CACHE_FULL_INTERVAL 0x10000000u
 
 /* Bit set of MI_CAP_* features this build implements. */
 MOSSINFER_API uint32_t mi_capabilities(void);
@@ -732,10 +734,14 @@ typedef struct mi_gen_params {
   /* 1 prefers the embedded multi bank for two or more character images, 0 (default) uses one identity. */
   int32_t snapref_multi_character;
   int32_t _reserved8;
+  /* After the 536-byte layout (MI_CAP_STEP_CACHE_FULL_INTERVAL). With FBCACHE, run all DiT blocks on steps
+   * 1, 1 + N, ... of each pass, including any corrector calls. 0 (default) disables the interval. Range [0, 10000]. */
+  int32_t step_cache_full_interval;
+  int32_t _reserved9;
 } mi_gen_params;
 
 /* Fills the first `struct_size` bytes of `params` with the defaults. struct_size is sizeof(mi_gen_params) of the
- * caller's header: 536 (SnapRef Mix), 496 (2.4, with snapref_adapter .. snapref_fidelity), 464 (2.3), 448, 408, 376, 320 (the 1.0.0
+ * caller's header: 544 (step_cache_full_interval), 536 (SnapRef Mix), 496 (SnapRef), 464 (2.3), 448, 408, 376, 320 (the 1.0.0
  * header), 240 (an earlier 0.2.0 header), or 168 for a program built against the 0.1.0 header (whose generations then
  * keep the 0.1.0 behaviour: save_metadata and include_prompts are 0). The fields after an older size keep their
  * defaults (for 320 bytes: no control adapter, accelerators off).
@@ -1029,7 +1035,7 @@ MOSSINFER_API mi_status mi_result_accel(const mi_result* result, mi_accel_info* 
 MOSSINFER_API const int32_t* mi_result_accel_cached_steps(const mi_result* result, size_t* count);
 /* The relative change of DiT block 0's output that the step cache measured at every DiT forward with the cache on (both
  * passes of a hires fix; a latent batch's forwards in latent order), in order: what the threshold was compared against;
- * NaN where a call had nothing to compare with. Owned by the result; `count` (required) receives their number. NULL
+ * NaN for cold calls and scheduled full steps. Owned by the result; `count` (required) receives their number. NULL
  * with *count 0 when there are none, and for a NULL result or count (mi_last_error_message() then set). */
 MOSSINFER_API const double* mi_result_accel_step_cache_diffs(const mi_result* result, size_t* count);
 
@@ -1501,6 +1507,9 @@ typedef struct mi_run_params {
   mi_resize_mode control_resize;
   /* (0, 1], required with the step cache on (0 is refused then: no model-dependent default); ignored when off. */
   double step_cache_threshold;
+  /* After the 208-byte layout: as mi_gen_params.step_cache_full_interval, using the resolved schedule step. */
+  int32_t step_cache_full_interval;
+  int32_t _reserved1;
 } mi_run_params;
 
 /* An output struct: struct_size set by the caller. */

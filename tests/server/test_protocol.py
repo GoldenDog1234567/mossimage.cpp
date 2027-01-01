@@ -301,7 +301,8 @@ class CpuProtocolTest(ProtocolTestBase):
                                                "te_host_pin": True, "progress_fraction": True, "inspect": True,
                                                "references": True, "check": True, "components": True,
                                                "vision_references": True, "vision_guidance": True, "bf16_fast": True,
-                                               "snapref": True, "snapref_mix": True, "mini_encoder": True, "model_cache": True})
+                                                "snapref": True, "snapref_mix": True, "mini_encoder": True, "model_cache": True,
+                                                "step_cache_full_interval": True})
         self.assertEqual(set(res["values"]), {"mode", "block_path", "tier", "attention", "dit_direct_io", "te_host_pin",
                                               "sampler", "scheduler", "noise_layout", "noise_source", "resize",
                                               "mask_encoding", "step_cache", "lora_placement", "snapref.mode",
@@ -703,6 +704,9 @@ class CpuProtocolTest(ProtocolTestBase):
             ({"step_cache": "fbcache", "step_cache_threshold": 0}, '"step_cache_threshold" must be a number in (0, 1]'),
             ({"step_cache": "fbcache", "step_cache_threshold": 1.5}, '"step_cache_threshold" must be a number in (0, 1]'),
             ({"step_cache_threshold": "0.05"}, '"step_cache_threshold" must be a number'),
+            ({"step_cache_full_interval": -1}, '"step_cache_full_interval" must be an integer in [0, 10000]'),
+            ({"step_cache_full_interval": 1.5}, '"step_cache_full_interval" must be an integer'),
+            ({"step_cache_full_interval": 10001}, '"step_cache_full_interval" must be an integer'),
         ]
         for i, (params, text) in enumerate(bad):
             r = self.server.call("generate", dict(base, **params), id=i)
@@ -750,7 +754,8 @@ class CpuProtocolTest(ProtocolTestBase):
                   {"kind": "color", "path": depth, "strength": 2}]}),
               dict(base, control={"adapter": adapter, "images": [{"kind": "canny", "path": adapter}]}),
               dict(base, cfg_truncation=0.8), dict(base, step_cache="fbcache"), dict(base, step_cache="off"),
-              dict(base, step_cache="fbcache", step_cache_threshold=0.05), dict(base, step_cache_threshold=1),
+              dict(base, step_cache="fbcache", step_cache_threshold=0.05, step_cache_full_interval=3),
+              dict(base, step_cache_full_interval=0), dict(base, step_cache_threshold=1),
               dict(base, control=ctl, cfg_truncation=0, step_cache="fbcache", hires={"width": 384, "height": 384})]
         for i, params in enumerate(ok):
             self.assertError(self.server.call("generate", params, id="ok%d" % i), "no_engine", "ok%d" % i)
@@ -812,7 +817,7 @@ class CpuProtocolTest(ProtocolTestBase):
         # No prompt, a blank one, or a full request: valid, then no engine.
         for i, params in enumerate((None, {}, {"prompt": ""}, {"prompt": "  "}, {"prompt": "a cat", "width": 512,
                                     "height": 768, "steps": 8, "cfg": 1, "loras": [{"path": lora, "strength": 0.5}],
-                                    "step_cache": "fbcache"})):
+                                    "step_cache": "fbcache", "step_cache_full_interval": 1})):
             self.assertError(self.server.call("preload", params, id="p%d" % i), "no_engine", "p%d" % i)
         # generate still requires its prompt (through the engine's own check).
         r = self.server.call("generate", {"output": out}, id="g")
@@ -862,7 +867,7 @@ class CpuProtocolTest(ProtocolTestBase):
                                 "skip_layers": [22], "latent": 0}], "guidance": "moss", "output": "guided_velocity",
                                 "exact_sigma": True, "steps": 4, "sigmas": [1.0, 0.5, 0.0],
                                 "control_images": [{"kind": "depth", "path": "/x.png"}], "step_cache": "fbcache",
-                                "step_cache_threshold": 0.2}),
+                                "step_cache_threshold": 0.2, "step_cache_full_interval": 2}),
                  ("denoise_step", {"sigma": 0.5, "step": 1, "rows": 3, "shape": [1, 8, 8], "control": True,
                                    "control_changed": True}),
                  ("run_end", {}), ("vae_encode", {"shm": "/a", "out_shm": "/b", "width": 64, "height": 32}),
@@ -887,6 +892,7 @@ class CpuProtocolTest(ProtocolTestBase):
                ("run_begin", {"rows": [{"conditioning": 1}], "sigmas": [1.0, "0"]}),
                ("run_begin", {"rows": [{"conditioning": 1}], "control_images": [{"kind": "depth"}]}),
                ("run_begin", {"rows": [{"conditioning": 1}], "step_cache_threshold": 0}),
+               ("run_begin", {"rows": [{"conditioning": 1}], "step_cache_full_interval": -1}),
                ("run_begin", {"rows": [{"conditioning": 1}], "certified": True}),
                ("denoise_step", {}), ("denoise_step", {"sigma": "1"}), ("denoise_step", {"sigma": 1, "shape": [1, 8]}),
                ("denoise_step", {"sigma": 1, "shape": [1, 0, 8]}), ("denoise_step", {"sigma": 1, "rows": 256}),

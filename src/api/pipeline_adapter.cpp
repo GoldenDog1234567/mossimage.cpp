@@ -556,6 +556,7 @@ pipeline::Request to_request(const mi_gen_params& p, fs::path* distill_time_embe
     throw std::invalid_argument("step_cache_threshold must be 0 (the default) or greater than 0 and at most 1.");
   }
   q.accel.step_cache_threshold = p.step_cache_threshold > 0 ? std::optional<double>(p.step_cache_threshold) : std::nullopt;
+  q.accel.step_cache_full_interval = p.step_cache_full_interval;
 
   // SnapRef uses reference_images, retaining alpha like the CLI. The pipeline checks compatibility with the
   // other generation options and, when it opens the adapter, whether the requested bank is available.

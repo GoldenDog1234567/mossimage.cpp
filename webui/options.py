@@ -165,6 +165,11 @@ def parse_form(form, reference_count, assets, hello):
         gen["step_cache"] = "fbcache"
         if form.get("step_cache_threshold", "").strip():
             gen["step_cache_threshold"] = number("step_cache_threshold", float, None, 0, 1, positive=True)
+        interval = number("step_cache_full_interval", int, 0, 0, 10_000)
+        if interval:
+            if not caps.get("step_cache_full_interval"):
+                raise InputError("step_cache_full_interval", "当前 moss-server 不支持定期完整重跑，请更新引擎或设为 0。")
+            gen["step_cache_full_interval"] = interval
 
     loras = form.getlist("lora")
     strengths = form.getlist("lora_strength")

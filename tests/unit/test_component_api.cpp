@@ -453,6 +453,10 @@ TEST(ComponentApi, RunSpecValidation) {
   refused(x, o, "The step cache needs an explicit threshold in (0, 1]");
   x.step_cache_threshold = 0.2;
   EXPECT_EQ(mi::api::to_run_spec(x, o).step_cache_threshold, 0.2);
+  x.step_cache_full_interval = 10001;
+  refused(x, o, "step_cache_full_interval");
+  x.step_cache_full_interval = 3;
+  EXPECT_EQ(mi::api::to_run_spec(x, o).step_cache_full_interval, 3);
   x.step_cache = MI_STEP_CACHE_OFF;
   x.step_cache_threshold = 2.0;  // ignored with the step cache off
   EXPECT_EQ(mi::api::to_run_spec(x, o).step_cache_threshold, 0.0);

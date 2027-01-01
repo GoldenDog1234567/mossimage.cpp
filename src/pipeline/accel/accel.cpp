@@ -9,6 +9,7 @@
 
 #include "core/cuda_check.h"
 #include "pipeline/accel/accel_kernels.h"
+#include "pipeline/sampler.h"
 
 namespace mi::pipeline::accel {
 namespace ak = accel_kernels;
@@ -47,9 +48,10 @@ StepCacheKind parse_step_cache(std::string_view name) {
 std::string Options::describe(bool do_cfg) const {
   std::string out;
   if (do_cfg && cfg_truncation < 1.0) out = "cfg_truncation " + number(cfg_truncation);
-  if (step_cache_on()) {
+  if (step_cache_can_reuse()) {
     out += (out.empty() ? "" : ", ") + std::string("step_cache ") + step_cache_name(step_cache) + " " +
            (step_cache_threshold ? number(*step_cache_threshold) : std::string("default"));
+    if (step_cache_full_interval > 1) out += " (full every " + std::to_string(step_cache_full_interval) + " steps)";
   }
   return out.empty() ? "off" : out;
 }
@@ -60,7 +62,7 @@ std::string threshold_source(const Options& requested, std::string_view lineage)
 }
 
 std::string base_model_threshold_warning(const Options& requested, std::string_view lineage) {
-  if (!requested.step_cache_on() || lineage != "base" || !requested.step_cache_threshold ||
+  if (!requested.step_cache_can_reuse() || lineage != "base" || !requested.step_cache_threshold ||
       *requested.step_cache_threshold <= kBaseModelFbCacheThreshold) {
     return {};
   }
@@ -95,6 +97,9 @@ void validate(const Options& o) {
       (!std::isfinite(*o.step_cache_threshold) || *o.step_cache_threshold <= 0.0 || *o.step_cache_threshold > 1.0)) {
     throw std::invalid_argument("step_cache_threshold must be greater than 0 and at most 1.");
   }
+  if (o.step_cache_full_interval < 0 || o.step_cache_full_interval > kMaxDenoiseSteps) {
+    throw std::invalid_argument("step_cache_full_interval must be between 0 and " + std::to_string(kMaxDenoiseSteps) + ".");
+  }
 }
 
 std::size_t FirstBlockCache::workspace_bytes(std::int64_t height, std::int64_t width, int rows) {
@@ -104,8 +109,8 @@ std::size_t FirstBlockCache::workspace_bytes(std::int64_t height, std::int64_t w
 }
 
 FirstBlockCache::FirstBlockCache(runtime::DeviceArena& arena, std::int64_t height, std::int64_t width, int rows,
-                                 double threshold)
-    : video_(height * width), threshold_(threshold) {
+                                 double threshold, int full_interval)
+    : video_(height * width), threshold_(threshold), full_interval_(full_interval) {
   if (rows < 1 || rows > moss_dit::kMaxRows) throw std::invalid_argument("FirstBlockCache: rows out of range");
   if (height < 1 || width < 1) throw std::invalid_argument("FirstBlockCache: bad latent grid");
   if (!std::isfinite(threshold) || threshold <= 0.0 || threshold > 1.0) {
@@ -201,7 +206,10 @@ bool FirstBlockCache::after_first_block(const Tensor& x, std::span<const moss_di
   if (current_.size() != rows.size()) throw std::logic_error("FirstBlockCache: after_first_block without before_blocks");
   ++calls_;
   const std::int64_t n = video_ * moss_dit::kDim;
-  const bool comparable = std::all_of(current_.begin(), current_.end(), [](const Slot* s) { return s->valid; });
+  // A scheduled refresh needs no reduction or device-to-host sync. Like a cold call it records no diff and
+  // replaces both residuals through the normal full-call path, even when the previous residual would have matched.
+  const bool comparable =
+      !force_full_ && std::all_of(current_.begin(), current_.end(), [](const Slot* s) { return s->valid; });
   double diff = std::numeric_limits<double>::quiet_NaN();
   if (comparable) {
     for (std::size_t r = 0; r < rows.size(); ++r) {

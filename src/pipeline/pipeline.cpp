@@ -747,6 +747,7 @@ Request request_from_parameters(const json::Value& doc) {
     number("step_cache_threshold", threshold);
     r.accel.step_cache_threshold = threshold;
   }
+  integer("step_cache_full_interval", r.accel.step_cache_full_interval);
   return r;
 }
 
@@ -841,6 +842,9 @@ GenerationMetadata generation_metadata(const Request& q, const Result& r) {
                                  ? r.accel.step_cache_threshold
                                  : q.accel.step_cache_threshold.value_or(accel::kDefaultFbCacheThreshold);
     m.extra.emplace_back("step_cache_threshold", num(threshold));
+    if (q.accel.step_cache_full_interval > 0) {
+      m.extra.emplace_back("step_cache_full_interval", std::to_string(q.accel.step_cache_full_interval));
+    }
   }
   return m;
 }
@@ -2700,7 +2704,8 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
       return !r.cancelled;
     };
     if (req.accel.step_cache_on()) {
-      step_cache.emplace(*m.arena, h, w, static_cast<int>(row_lengths.size()), r.accel.step_cache_threshold);
+      step_cache.emplace(*m.arena, h, w, static_cast<int>(row_lengths.size()), r.accel.step_cache_threshold,
+                         req.accel.step_cache_full_interval);
       m.dit->set_step_cache(&*step_cache);
       step_cache_reset.dit = m.dit.get();
     }
@@ -2762,10 +2767,13 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
     return finish();
   }
   // Compute and streaming rates from a single pass at one size (a hires fix's passes mix sizes).
-  // Not from accelerated steps (P6b: cached / truncated steps are no measure of the DiT's rate).
+  // Not from accelerated steps or cache maintenance (even a forced refresh copies residuals).
   // Not from reference requests either (their prefill and extra attention are no measure of the plain step).
   // A vision-guided run's rows change between steps: its step times do not teach the per-row cost.
-  if (!hires && sched1.num_steps() > 0 && !req.accel.active(g.do_cfg()) && !refs_on && !g.vision_plain) m.learn_from_denoise(r);
+  if (!hires && sched1.num_steps() > 0 && !req.accel.step_cache_on() && !req.accel.active(g.do_cfg()) && !refs_on &&
+      !g.vision_plain) {
+    m.learn_from_denoise(r);
+  }
 
   // 5. Hires fix: decode the first pass, upscale it in pixel space, encode it at the target size, and refine it there.
   if (hires) {

@@ -129,6 +129,8 @@ using LinearInputHook = std::function<void(int block, BlockGemm gemm, const Tens
 class StepCacheHook {
  public:
   virtual ~StepCacheHook() = default;
+  // Zero-based step within the pass. All model calls of a step (including correctors) share this index.
+  virtual void set_step(int /*step*/) {}
   virtual void before_blocks(const Tensor& x, std::span<const Row> rows, std::span<const std::int64_t> offsets,
                              std::int64_t video, cudaStream_t stream) = 0;
   virtual bool after_first_block(const Tensor& x, std::span<const Row> rows, std::span<const std::int64_t> offsets,

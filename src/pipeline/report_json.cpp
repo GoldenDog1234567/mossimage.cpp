@@ -112,7 +112,8 @@ ReportParts report_parts(const Request& q, const Result& r, std::string_view lat
   // P6b accelerators as requested.
   o << ", \"cfg_truncation\": " << num(q.accel.cfg_truncation) << ", \"step_cache\": \""
     << accel::step_cache_name(q.accel.step_cache) << "\", \"step_cache_threshold\": "
-    << (q.accel.step_cache_threshold ? num(*q.accel.step_cache_threshold) : std::string("null"));
+    << (q.accel.step_cache_threshold ? num(*q.accel.step_cache_threshold) : std::string("null"))
+    << ", \"step_cache_full_interval\": " << q.accel.step_cache_full_interval;
   // img2img / inpainting / hires fix (P7b): the images by name and size (their pixels are not reported).
   const auto image = [&](const std::shared_ptr<const Image>& p) {
     if (p == nullptr) return std::string("null");
@@ -178,10 +179,11 @@ ReportParts report_parts(const Request& q, const Result& r, std::string_view lat
   o << " \"accelerators\": {\"lossy\": " << tf(q.accel.active(q.cfg != 1.0)) << ", \"active\": "
     << json_escape(ran.describe(q.cfg != 1.0)) << ", \"step_cache_threshold\": "
     << (ac.step_cache_threshold > 0 ? num(ac.step_cache_threshold) : std::string("null")) << ", \"step_cache_threshold_source\": "
-    << json_escape(ac.step_cache_threshold_source) << ", \"cfg_truncated_steps\": " << ac.cfg_truncated_steps
+    << json_escape(ac.step_cache_threshold_source) << ", \"step_cache_full_interval\": "
+    << (ran.step_cache_on() ? ran.step_cache_full_interval : 0) << ", \"cfg_truncated_steps\": " << ac.cfg_truncated_steps
     << ", \"step_cache_calls\": " << ac.dit_calls << ", \"step_cache_reused\": " << ac.cached_calls
     << ", \"cached_steps\": " << json_layers(ac.cached_steps) << ", \"step_cache_diffs\": [";
-  // Every call's relative change of block 0 (null where there was nothing to compare with): what the threshold saw.
+  // Every call's relative change of block 0 (null when the comparison was skipped): what the threshold saw.
   for (std::size_t i = 0; i < ac.step_cache_diffs.size(); ++i) o << (i ? ", " : "") << num(ac.step_cache_diffs[i]);
   o << "], \"warnings\": " << strings(r.accel_warnings) << "},\n";
   // P6: the quality object (pipeline/quality_report.h: tier, config, engine numerics, cuBLASLt, GPU class, models),

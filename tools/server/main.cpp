@@ -884,6 +884,7 @@ class Server {
            ",\"snapref\":" + tf(caps & MI_CAP_SNAPREF) +
            ",\"snapref_mix\":" + tf(caps & MI_CAP_SNAPREF_MIX) +
            ",\"model_cache\":" + tf(caps & MI_CAP_MODEL_CACHE) +
+           ",\"step_cache_full_interval\":" + tf(caps & MI_CAP_STEP_CACHE_FULL_INTERVAL) +
            ",\"mini_encoder\":" + tf(caps & MI_CAP_MINI_ENCODER) +
            "},\"values\":{" + values + "},\"probe\":{\"driver_cuda_version\":" +
            std::to_string(probe.driver_cuda_version) + ",\"runtime_cuda_version\":" + std::to_string(probe.runtime_cuda_version) +
@@ -990,7 +991,7 @@ class Server {
             "include_prompts", "preview_output", "preview_every", "init_image", "mask", "mask_encoding",
             "denoise_strength", "resize", "hires", "distill", "control", "cfg_truncation", "step_cache",
             "references", "lora_placement",
-            "step_cache_threshold", "vision_references", "snapref"});
+            "step_cache_threshold", "step_cache_full_interval", "vision_references", "snapref"});
     auto w = std::make_unique<Work>();
     const auto output = p.string("output");
     if (!output || output->empty()) throw RequestError("invalid_params", "\"output\" (PNG path) is required");
@@ -1006,7 +1007,7 @@ class Server {
             "flow_multiplier", "noise_layout", "noise_source", "eta", "s_noise", "dataspace", "loras", "init_image", "mask",
             "mask_encoding", "denoise_strength", "resize", "hires", "distill", "control", "cfg_truncation", "step_cache",
             "references", "lora_placement",
-            "step_cache_threshold", "vision_references", "snapref"});
+            "step_cache_threshold", "step_cache_full_interval", "vision_references", "snapref"});
     auto w = std::make_unique<Work>();
     request_params(p, *w, true);
     return start(std::move(w), id, Kind::kPreload);
@@ -1181,6 +1182,7 @@ class Server {
       if (!(*v > 0 && *v <= 1)) throw RequestError("invalid_params", "\"step_cache_threshold\" must be a number in (0, 1]");
       g.step_cache_threshold = *v;
     }
+    if (const auto v = p.integer("step_cache_full_interval", 0, 10000)) g.step_cache_full_interval = static_cast<std::int32_t>(*v);
     const auto preview_every = p.integer("preview_every", 1, kI32);
     if (const auto v = p.string("preview_output")) {
       if (v->empty()) throw RequestError("invalid_params", "\"preview_output\" must be a PNG path");
@@ -1437,7 +1439,7 @@ class Server {
                        "dataspace", "loras", "save_metadata", "include_prompts", "preview_output", "preview_every",
                        "init_image", "mask", "mask_encoding", "denoise_strength", "resize", "hires", "distill", "control",
                        "cfg_truncation", "step_cache", "references", "lora_placement", "step_cache_threshold",
-                       "vision_references", "snapref"});
+                       "step_cache_full_interval", "vision_references", "snapref"});
       request_params(gen_params, w, false);
     } catch (const RequestError& e) {
       request_error = e;
@@ -1908,7 +1910,8 @@ class Server {
                "slg_layers", "slg_scale", "slg_start", "slg_stop", "max_sequence_length", "sampler", "scheduler",
                "flow_multiplier", "noise_layout", "noise_source", "eta", "s_noise", "dataspace", "loras", "init_image",
                "mask", "mask_encoding", "denoise_strength", "resize", "hires", "distill", "control", "cfg_truncation",
-               "step_cache", "references", "lora_placement", "step_cache_threshold", "vision_references", "snapref"});
+               "step_cache", "references", "lora_placement", "step_cache_threshold", "step_cache_full_interval",
+               "vision_references", "snapref"});
       request_params(pp, plan, true);
       sp.plan_request = &plan.params;
     }
@@ -2221,13 +2224,13 @@ class Server {
   // run_begin {"width", "height", "rows": [{"conditioning", "skip_layers"?, "latent"?}], "guidance"?, "output"?,
   // "exact_sigma"?, "crops"?, "sigmas"? | "scheduler", "steps", "shift", "flow_multiplier", "denoise_strength", "cfg",
   // "slg_*", "loras", "control_lora_strength", "control_images", "control_resize", "cfg_truncation", "step_cache",
-  // "step_cache_threshold"}: mi_run_begin, then the run's region (mi_run_adopt_staging) ->
+  // "step_cache_threshold", "step_cache_full_interval"}: mi_run_begin, then the run's region (mi_run_adopt_staging) ->
   // {"sigmas", "info", "shm", "tensors", "adopted"}.
   std::optional<std::string> run_begin(const Params& p, const std::string& id) {
     p.only({"width", "height", "rows", "guidance", "output", "exact_sigma", "crops", "sigmas", "scheduler", "steps",
             "shift", "flow_multiplier", "denoise_strength", "cfg", "slg_layers", "slg_scale", "slg_start", "slg_stop",
             "loras", "control_lora_strength", "control_images", "control_resize", "cfg_truncation", "step_cache",
-            "step_cache_threshold"});
+            "step_cache_threshold", "step_cache_full_interval"});
     auto rq = std::make_shared<RunRequest>();
     mi_run_params& r = rq->params;
     if (const mi_status s = mi_run_params_init(&r, sizeof r); s != MI_OK) throw_status(s);
@@ -2296,6 +2299,7 @@ class Server {
       if (!(*v > 0 && *v <= 1)) throw RequestError("invalid_params", "\"step_cache_threshold\" must be a number in (0, 1]");
       r.step_cache_threshold = *v;
     }
+    if (const auto v = p.integer("step_cache_full_interval", 0, 10000)) r.step_cache_full_interval = static_cast<std::int32_t>(*v);
     Session& s = session();
     return enqueue(id, SessionTask::Kind::kCall, [this, &s, rq] { return begin_run(s, *rq); });
   }
@@ -2674,6 +2678,9 @@ class Server {
       // Settings without effect, as `moss-infer generate` warns about them.
       if (g.step_cache_threshold != 0 && g.step_cache == MI_STEP_CACHE_OFF) {
         add("step_cache_threshold has no effect without step_cache \"fbcache\"");
+      }
+      if (g.step_cache_full_interval != 0 && g.step_cache == MI_STEP_CACHE_OFF) {
+        add("step_cache_full_interval has no effect without step_cache \"fbcache\"");
       }
       if (g.cfg_truncation < 1.0 && !truncating) add("cfg_truncation has no effect without CFG (cfg 1)");
       for (const std::int32_t negative : {0, 1}) {

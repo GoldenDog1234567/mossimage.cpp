@@ -99,7 +99,7 @@ TEST(CApi, VersionAndAbi) {
                                   MI_CAP_TE_HOST_PIN | MI_CAP_PROGRESS_FRACTION | MI_CAP_INSPECT | MI_CAP_COMPONENTS |
                                   MI_CAP_REFERENCE_IMAGES | MI_CAP_CHECK | MI_CAP_VISION_REFERENCES | MI_CAP_VISION_GUIDANCE |
                                   MI_CAP_BF16_FAST | MI_CAP_MINI_ENCODER | MI_CAP_SNAPREF | MI_CAP_SNAPREF_MIX |
-                                  MI_CAP_MODEL_CACHE);
+                                  MI_CAP_MODEL_CACHE | MI_CAP_STEP_CACHE_FULL_INTERVAL);
   EXPECT_EQ(mi_capabilities() & MI_CAP_COMFYUI_MODELS, 0u);
   EXPECT_EQ(MI_CAP_PREVIEW | MI_CAP_COMFYUI_MODELS | MI_CAP_MODEL_FILES | MI_CAP_LORA | MI_CAP_TIERS | MI_CAP_SAMPLERS, 0x3fu);
   EXPECT_EQ(MI_CAP_IMAGE_INPUT, 0x40u);
@@ -122,6 +122,7 @@ TEST(CApi, VersionAndAbi) {
   EXPECT_EQ(MI_CAP_SNAPREF, 0x2000000u);
   EXPECT_EQ(MI_CAP_SNAPREF_MIX, 0x4000000u);
   EXPECT_EQ(MI_CAP_MODEL_CACHE, 0x8000000u);
+  EXPECT_EQ(MI_CAP_STEP_CACHE_FULL_INTERVAL, 0x10000000u);
   EXPECT_STREQ(mi_status_string(MI_OK), "MI_OK");
   EXPECT_STREQ(mi_status_string(MI_CANCELLED), "MI_CANCELLED");
   EXPECT_STREQ(mi_status_string(MI_ERR_BUSY), "MI_ERR_BUSY");
@@ -198,6 +199,7 @@ TEST(CApi, DefaultsMirrorThePipeline) {
   EXPECT_EQ(q.accel.step_cache, mi::pipeline::accel::StepCacheKind::kOff);
   EXPECT_EQ(g._reserved4, 0);
   EXPECT_EQ(g.step_cache_threshold, 0.0);  // unset: Options::step_cache_threshold
+  EXPECT_EQ(g.step_cache_full_interval, 0);
   EXPECT_FALSE(q.accel.step_cache_threshold.has_value());
 
   mi_engine_params e;
@@ -398,10 +400,10 @@ TEST(CApi, OldStructSizes) {
   g._reserved1 = 0;
   g.struct_size = sizeof g;
   EXPECT_EQ(mi_gen_params_validate(&g), MI_ERR_INVALID_ARGUMENT);
-  for (const std::size_t bad : {kGen01 - 8, kGen01 + 8, sizeof g - 8}) {
+  for (const std::size_t bad : {kGen01 - 8, kGen01 + 8, sizeof g - 4}) {
     g.struct_size = bad;
     EXPECT_EQ(mi_gen_params_validate(&g), MI_ERR_ABI_MISMATCH) << bad;
-    EXPECT_NE(last_error().find("168, 240, 320, 376, 408, 448, 464, 496 or 536"), std::string::npos) << last_error();
+    EXPECT_NE(last_error().find("168, 240, 320, 376, 408, 448, 464, 496, 536 or 544"), std::string::npos) << last_error();
   }
 
   mi_engine_params e;
@@ -812,7 +814,7 @@ TEST(CApi, StructSizeChecks) {
   // A struct filled for another size is rejected by every function that reads it.
   mi_gen_params g = gen_defaults();
   g.prompt = "a cat";
-  g.struct_size = sizeof g - 8;
+  g.struct_size = sizeof g - 4;
   EXPECT_EQ(mi_gen_params_validate(&g), MI_ERR_ABI_MISMATCH);
   mi_engine_params e = engine_defaults();
   e.model_path = "/nonexistent";
@@ -2122,6 +2124,8 @@ TEST(CApi, ControlAndAccelerators) {
   EXPECT_FALSE(q.accel.step_cache_threshold.has_value());  // 0: unset, the model's default (the pipeline's to pick)
   p.step_cache_threshold = 0.2;
   EXPECT_EQ(mi::api::to_request(p).accel.step_cache_threshold, 0.2);
+  p.step_cache_full_interval = 3;
+  EXPECT_EQ(mi::api::to_request(p).accel.step_cache_full_interval, 3);
   // Validation loads nothing: 1x1 stand-ins, and an undecodable file passes until mi_generate() decodes it.
   q = mi::api::to_request(p, nullptr, false);
   ASSERT_EQ(q.control.images.size(), 2u);
@@ -2190,6 +2194,8 @@ TEST(CApi, ControlAndAccelerators) {
        "step_cache: unknown value 2"},
       {"MAX_ENUM step_cache", [](mi_gen_params& g, mi_control_image*) { g.step_cache = MI_STEP_CACHE_MAX_ENUM; },
        "step_cache: unknown value 2147483647"},
+      {"negative interval", [](mi_gen_params& g, mi_control_image*) { g.step_cache_full_interval = -1; },
+       "step_cache_full_interval"},
       {"negative threshold", [](mi_gen_params& g, mi_control_image*) { g.step_cache_threshold = -0.01; },
        "step_cache_threshold must be 0 (the default) or greater than 0 and at most 1"},
       {"threshold above 1", [](mi_gen_params& g, mi_control_image*) { g.step_cache_threshold = 1.01; }, "step_cache_threshold"},

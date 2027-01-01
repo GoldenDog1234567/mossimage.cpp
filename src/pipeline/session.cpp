@@ -146,6 +146,7 @@ Request run_request(const SessionOptions& o, const RunSpec& spec, const Guidance
   q.resize = spec.control_resize;
   q.accel.cfg_truncation = spec.cfg_truncation;
   q.accel.step_cache = spec.step_cache;
+  q.accel.step_cache_full_interval = spec.step_cache_full_interval;
   if (spec.step_cache != accel::StepCacheKind::kOff) q.accel.step_cache_threshold = spec.step_cache_threshold;
   q.decode = true;
   return q;
@@ -742,7 +743,8 @@ void Session::begin_run(const RunSpec& spec) {
     m.dit->set_input_extension(nullptr);
   }
   if (spec.step_cache != accel::StepCacheKind::kOff) {
-    R.cache.emplace(arena, R.h, R.w, static_cast<int>(sh.rows.size()), r.accel.step_cache_threshold);
+    R.cache.emplace(arena, R.h, R.w, static_cast<int>(sh.rows.size()), r.accel.step_cache_threshold,
+                    spec.step_cache_full_interval);
     R.cache->set_per_latent(!R.batched);  // a streamed batch decides jointly: every forward judges every row
     m.dit->set_step_cache(&*R.cache);
   } else {
@@ -1044,6 +1046,8 @@ StepReport Session::step(const StepArgs& a) {
     if (crop) {
       m.dit->set_step_cache(nullptr);  // crops bypass the step cache, its state untouched
       m.dit->set_graphs_paused(true);  // and CUDA graphs: one-off shapes run eagerly
+    } else if (R.cache) {
+      R.cache->set_step(pos.step);  // shared by every latent's forward, including repeated calls at this step
     }
     // A call over several latents runs one forward per latent, its rows in row order: each latent gets its single-image
     // forward (mi_generate's shapes, graphs and bits, a side branch's GEMM included), since one batched forward over

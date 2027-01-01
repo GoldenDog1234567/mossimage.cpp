@@ -125,6 +125,7 @@ int denoise(moss_dit::MossDit& dit, runtime::DeviceArena& arena, const Tensor& c
       rows[n] = {plain_text, {}};
       outs[n++] = v_plain;
     }
+    if (auto* cache = dit.step_cache()) cache->set_step(call.step);
     dit.forward(x, call.timestep, std::span<const moss_dit::Row>(rows, n), std::span<const Tensor>(outs, n), s);
     if (both) cfg_combine(v_cond, v_plain, static_cast<float>(wv), v_cond, s);  // plain + w * (cond - plain)
 

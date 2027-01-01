@@ -55,6 +55,7 @@ constexpr const char* kUsage =
     "                           [--init-image <png|jpg> [--strength X] [--mask <png|jpg>] [--resize crop|fit|stretch]]\n"
     "                           [--hires <W>x<H>|<scale> [--hires-strength X] [--hires-steps N]]\n"
     "                           [--cfg-truncation X] [--step-cache off|fbcache] [--step-cache-threshold X]\n"
+    "                           [--step-cache-full-interval N]\n"
     "                           [--control <file> [--control-scale S] [--control-image <kind>=<png|jpg>\n"
     "                            [--control-strength X] [--control-start X] [--control-end X]]...]\n"
     "                           [--reference <png|jpg>]... [--reference-max-edge N]\n"
@@ -109,7 +110,8 @@ constexpr const char* kUsage =
     "--step-cache fbcache reuses the DiT's blocks 1..41 from the last full DiT call while block 0's output residual changed\n"
     "by less than --step-cache-threshold (relative L1; default 0.02 on the base model, 0.03 on the SFT model and its\n"
     "derived files; 0.05-0.08 are faster but may change the composition, the base model's from 0.03).\n"
-    "--params may carry \"cfg_truncation\", \"step_cache\" and \"step_cache_threshold\".\n"
+    "--step-cache-full-interval N forces every DiT call on steps 1, 1+N, ... of each pass to refresh the cache\n"
+    "(0..10000; default 0 = off). --params keys: cfg_truncation, step_cache, step_cache_threshold, step_cache_full_interval.\n"
     "--control loads a control adapter (a LoRA with a widened DiT input embedder, e.g. the MOSS-Image color/depth\n"
     "control); --control-scale sets its LoRA strength (default 1). Each --control-image gives one input of the\n"
     "adapter's kinds (e.g. color=map.png, depth=depth.png: near = white), brought to the output size with --resize and\n"
@@ -500,6 +502,7 @@ int generate_or_check(const std::vector<std::string>& args, bool check) {
       else if (f == "--cfg-truncation") req.accel.cfg_truncation = to_double(f, v);
       else if (f == "--step-cache") req.accel.step_cache = pipeline::accel::parse_step_cache(v);
       else if (f == "--step-cache-threshold") req.accel.step_cache_threshold = to_double(f, v);
+      else if (f == "--step-cache-full-interval") req.accel.step_cache_full_interval = to_int32(f, v);
       else if (f == "--quiet") quiet = true;
       else if (f == "--reference") reference_images.push_back(path_arg(v, f));
       else if (f == "--reference-max-edge") req.references.max_edge = to_int32(f, v);
@@ -541,6 +544,9 @@ int generate_or_check(const std::vector<std::string>& args, bool check) {
   // Accelerator settings that do nothing (from flags or --params, after the distill defaults).
   if ((given("--step-cache-threshold") || in_params("step_cache_threshold")) && !req.accel.step_cache_on()) {
     std::fprintf(stderr, "warning: the step-cache threshold has no effect without --step-cache fbcache\n");
+  }
+  if (req.accel.step_cache_full_interval > 0 && !req.accel.step_cache_on()) {
+    std::fprintf(stderr, "warning: --step-cache-full-interval has no effect without --step-cache fbcache\n");
   }
   if (req.accel.cfg_truncation < 1.0 && req.cfg == 1.0) {
     std::fprintf(stderr, "warning: CFG truncation has no effect without CFG (cfg 1)\n");

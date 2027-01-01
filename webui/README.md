@@ -66,7 +66,7 @@ python -B -m webui --server /path/to/moss-server --data-dir "$HOME/moss-webui/da
 1. 在顶栏选择模型、UNet / DiT 权重和质量档（如 INT4 ConvRot 用 `turbo`，INT8 ConvRot 用 `high`）。在「模型组件和设备」选择文本编码器、VAE 和 GPU。Mini Encoder 需要匹配的学生编码器和投影。
 2. 选择「文生图」或「参考图生成」，输入提示词并调整尺寸、步数、种子和采样参数。点「生成」或按 `Ctrl+Enter`（macOS 用 `⌘+Enter`）。打开「任务队列」可切换或取消任务。按提交顺序逐个执行，预览在桌面右侧、手机下方。
 3. 「参考图生成」按顺序接收最多四张 PNG/JPEG。SnapRef 4.1 需要引擎支持 `snapref_mix`。「角色与风格 · 同图」让每张图提供两种信息；「Mix · 逐图指定用途」可分别指定角色、风格或两者。各分支强度为 0–2，分别乘以总强度，0 跳过该分支。两张以上角色图可启用多角色。可叠加普通 LoRA，使用编辑 LoRA 时关闭 SnapRef。
-4. 可选的提前结束 CFG、First-Block Cache 和 [Pascal INT8 注意力](../docs/sm60.md#pascal-int8-attention) 会改变计算结果。参数含义见[加速器说明](../docs/c-api.md#accelerators)。
+4. 可选的提前结束 CFG、First-Block Cache 和 [Pascal INT8 注意力](../docs/sm60.md#pascal-int8-attention) 会改变计算结果。在「高级采样、缓存和预览」勾选 First-Block Cache 后，可设置**完整重跑间隔（步）**（需要支持 `step_cache_full_interval` 的 `moss-server`）。默认 `0` 仅按阈值判断；`1` 每步完整计算；例如填 `3`，第 1、4、7… 步强制跑完所有 DiT 块并刷新缓存，其余步仍按阈值判断。详见[加速器说明](../docs/c-api.md#accelerators)。
 5. 浏览器保存草稿，图片保存在服务端 `input/` 和 `output/`。在「图片历史」中查看、放大、用作参考图或收藏到 `favo/`。「PNG 信息」可以读取生成参数并填回提示词。默认成图包含提示词和参数，可在生成前关闭写入。重启会清空当前队列，保留图片与磁盘缓存。
 
 ## 查看缓存与卸载
@@ -90,6 +90,6 @@ POST 请求需携带 `X-Moss-WebUI: 1`。浏览器使用 `/api/events?assets=1` 
 从仓库根目录运行，无需模型或 GPU：
 
 ```sh
-python -B -m unittest -v webui.test_memory webui.test_assets
+python -B -m unittest -v webui.test_memory webui.test_assets webui.test_step_cache
 node --check webui/static/studio.js
 ```

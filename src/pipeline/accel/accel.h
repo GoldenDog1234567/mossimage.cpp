@@ -16,7 +16,7 @@
 // on the MOSS DiT through moss_dit::StepCacheHook. Every DiT call runs block 0; its output residual r0 = x1 - x0 on the
 // video tokens of every row is compared with r0 of the last call that ran every block:
 //   diff = sum |r0 - r0_prev| / sum |r0_prev|   (summed over all rows of the forward: the batched-CFG semantics)
-// diff < threshold reuses the cache: blocks 1..41 do not run (nor are streamed), and each row's video tokens become
+// Outside scheduled full steps, diff < threshold skips blocks 1..41 (including streaming). Each row's video tokens become
 // x1 + R with R the row's residual of blocks 1..41 from that last full call (R = x_41 - x1). Otherwise every block runs
 // and r0_prev and R are refreshed. Residuals are bf16, as the reference keeps them in the model dtype. The comparison
 // is always against the last full call, so the drift accumulates and forces a recompute. Each row (identified by its
@@ -26,8 +26,8 @@
 // a row absent from a call loses its residuals, so a row identity that comes back never gets a stale R. Each forward
 // decides for its own rows: a component run's latent batch runs one forward per latent (Session::step), so each latent
 // reuses as its image alone would, and a forward over one latent judges absences among that latent's rows only (a
-// batched forward over several latents, a streamed DiT's, judges every row). The decision needs one device-to-host
-// synchronization per forward. Works with every block path (CUDA graphs: block 0 replays, the
+// batched forward over several latents, a streamed DiT's, judges every row). Only calls that compare residuals need a
+// device-to-host synchronization. Works with every block path (CUDA graphs: block 0 replays, the
 // hook runs between graphs), streamed blocks (a reuse ends the streaming pass after block 0), LoRA side branches and
 // INT8/INT4 blocks: the hook only reads and writes the residual stream.
 // TeaCache (Liu et al. 2024, "Timestep Embedding Tells: It's Time to Cache for Video Diffusion Model") is not offered:
@@ -65,7 +65,7 @@ inline constexpr double kDefaultFbCacheThreshold = 0.03;
 // The highest FBCache threshold that keeps the base model's composition (RTX 5090, 2026-10-23, the same 4 prompts and
 // seeds against the uncached image: base min DINOv2 0.77 at 0.03 and 0.53 at 0.05; the SFT model stays at 0.93 or
 // above at both, bf16 and INT8): the default on the base model (pipeline.h dit_lineage). A threshold the user set is
-// never changed: one above this on the base model gets a warning (Result::accel_warnings).
+// never changed: one above this on the base model gets a warning when reuse is possible (Result::accel_warnings).
 inline constexpr double kBaseModelFbCacheThreshold = 0.02;
 // The default threshold for a DiT of `lineage` ("base", "sft" or "": pipeline.h dit_lineage).
 double default_fbcache_threshold(std::string_view lineage);
@@ -76,10 +76,14 @@ struct Options {
   // (0, 1]; used (and validated) with a step cache only. Unset: the model's default (default_fbcache_threshold), which
   // the pipeline fills in and reports (Stats::step_cache_threshold).
   std::optional<double> step_cache_threshold;
+  // Every N steps starting at the first of each pass, run all blocks for every call. 0: threshold alone.
+  int step_cache_full_interval = 0;
 
   bool step_cache_on() const { return step_cache != StepCacheKind::kOff; }
+  // Full refreshes still maintain the cache and its statistics, but interval 1 can never skip a block.
+  bool step_cache_can_reuse() const { return step_cache_on() && step_cache_full_interval != 1; }
   // Whether a lossy accelerator changes a run with (do_cfg) or without classifier-free guidance.
-  bool active(bool do_cfg) const { return step_cache_on() || (do_cfg && cfg_truncation < 1.0); }
+  bool active(bool do_cfg) const { return step_cache_can_reuse() || (do_cfg && cfg_truncation < 1.0); }
   // "cfg_truncation 0.8, step_cache fbcache 0.05" (the active ones; "off" when none; an unset threshold: "default").
   std::string describe(bool do_cfg) const;
 };
@@ -92,8 +96,7 @@ struct Stats {
   int dit_calls = 0;            // DiT calls with the step cache on
   int cached_calls = 0;         // of which reused the cache (blocks 1..41 skipped)
   std::vector<int> cached_steps;  // 1-based steps (counting on across passes) with a call that reused the cache
-  // The relative change FirstBlockCache measured at every call, both passes (NaN where a call had nothing to compare
-  // with): what the threshold was compared against.
+  // The relative change at each call, both passes (NaN for cold calls and scheduled refreshes).
   std::vector<double> step_cache_diffs;
   double step_cache_threshold = 0;  // the threshold the cache ran with (the request's, or the model's default); 0: off
   std::string step_cache_threshold_source;  // "request", or "default for the base model" (sft, unrecognized)
@@ -102,8 +105,7 @@ struct Stats {
 // The report's words for where a run's threshold came from: "request", or "default for the <lineage> model"
 // ("unrecognized" for an empty lineage).
 std::string threshold_source(const Options& requested, std::string_view lineage);
-// A threshold the user set above kBaseModelFbCacheThreshold on the base model: the warning (empty otherwise; the
-// threshold stands).
+// Warn about a user threshold above kBaseModelFbCacheThreshold on the base model only if reuse is possible.
 std::string base_model_threshold_warning(const Options& requested, std::string_view lineage);
 // A step cache that never reused over a whole run: the warning with what it measured (empty when it reused, was off,
 // or had fewer than 4 comparable calls: finite entries of step_cache_diffs).
@@ -118,13 +120,15 @@ class FirstBlockCache final : public moss_dit::StepCacheHook {
   static std::size_t workspace_bytes(std::int64_t height, std::int64_t width, int rows);
   // Takes its buffers from the arena stack (released with the caller's scope; the forwards' stack lies above them).
   // Throws std::invalid_argument for rows outside [1, kMaxRows] or a threshold outside (0, 1].
-  FirstBlockCache(runtime::DeviceArena& arena, std::int64_t height, std::int64_t width, int rows, double threshold);
+  FirstBlockCache(runtime::DeviceArena& arena, std::int64_t height, std::int64_t width, int rows, double threshold,
+                  int full_interval = 0);
   // The DiT holds a pointer to it and its buffers are arena stack memory: neither copied nor moved.
   FirstBlockCache(const FirstBlockCache&) = delete;
   FirstBlockCache& operator=(const FirstBlockCache&) = delete;
   FirstBlockCache(FirstBlockCache&&) = delete;
   FirstBlockCache& operator=(FirstBlockCache&&) = delete;
 
+  void set_step(int step) override { force_full_ = full_interval_ > 0 && step % full_interval_ == 0; }
   void before_blocks(const Tensor& x, std::span<const moss_dit::Row> rows, std::span<const std::int64_t> offsets,
                      std::int64_t video, cudaStream_t stream) override;
   bool after_first_block(const Tensor& x, std::span<const moss_dit::Row> rows, std::span<const std::int64_t> offsets,
@@ -145,7 +149,7 @@ class FirstBlockCache final : public moss_dit::StepCacheHook {
 
   int calls() const { return calls_; }
   int reused() const { return reused_; }
-  // The relative change of every call (NaN where a call had nothing to compare with).
+  // The relative change of every call (NaN if the comparison was skipped).
   const std::vector<double>& diffs() const { return diffs_; }
 
  private:
@@ -167,6 +171,8 @@ class FirstBlockCache final : public moss_dit::StepCacheHook {
 
   std::int64_t video_ = 0;  // h * w
   double threshold_ = 0;
+  int full_interval_ = 0;
+  bool force_full_ = false;
   bool per_latent_ = true;
   std::vector<Slot> slots_;
   std::vector<Slot*> current_;  // the slot of each row of the running call

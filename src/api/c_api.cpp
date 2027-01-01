@@ -151,7 +151,7 @@ MI_LAYOUT(mi_progress, step_seconds, 24);
 MI_LAYOUT(mi_progress, elapsed_seconds, 32);  // the 1.0.0 layout ends here (40 bytes)
 MI_LAYOUT(mi_progress, fraction, 40);
 MI_LAYOUT(mi_progress, eta_seconds, 48);
-static_assert(sizeof(mi_gen_params) == 536);
+static_assert(sizeof(mi_gen_params) == 544);
 MI_LAYOUT(mi_gen_params, struct_size, 0);
 MI_LAYOUT(mi_gen_params, prompt, 8);
 MI_LAYOUT(mi_gen_params, negative_prompt, 16);
@@ -234,6 +234,8 @@ MI_LAYOUT(mi_gen_params, snapref_style_share, 512);
 MI_LAYOUT(mi_gen_params, snapref_mix_roles, 520);
 MI_LAYOUT(mi_gen_params, snapref_multi_character, 528);
 MI_LAYOUT(mi_gen_params, _reserved8, 532);
+MI_LAYOUT(mi_gen_params, step_cache_full_interval, 536);
+MI_LAYOUT(mi_gen_params, _reserved9, 540);
 static_assert(sizeof(mi_reference_image) == 24);  // array element: no struct_size, frozen
 MI_LAYOUT(mi_reference_image, image, 0);
 MI_LAYOUT(mi_reference_image, image_path, 8);
@@ -450,7 +452,7 @@ MI_LAYOUT(mi_run_row, skip_layers, 8);
 MI_LAYOUT(mi_run_row, skip_layers_count, 16);
 MI_LAYOUT(mi_run_row, latent, 24);
 MI_LAYOUT(mi_run_row, _reserved0, 28);
-static_assert(sizeof(mi_run_params) == 208);
+static_assert(sizeof(mi_run_params) == 216);
 MI_LAYOUT(mi_run_params, struct_size, 0);
 MI_LAYOUT(mi_run_params, width, 8);
 MI_LAYOUT(mi_run_params, height, 12);
@@ -482,6 +484,8 @@ MI_LAYOUT(mi_run_params, cfg_truncation, 184);
 MI_LAYOUT(mi_run_params, step_cache, 192);
 MI_LAYOUT(mi_run_params, control_resize, 196);
 MI_LAYOUT(mi_run_params, step_cache_threshold, 200);
+MI_LAYOUT(mi_run_params, step_cache_full_interval, 208);
+MI_LAYOUT(mi_run_params, _reserved1, 212);
 static_assert(sizeof(mi_run_info) == 64);
 MI_LAYOUT(mi_run_info, struct_size, 0);
 MI_LAYOUT(mi_run_info, latent_channels, 8);
@@ -531,7 +535,7 @@ constexpr std::size_t kGenParamsSizes[] = {offsetof(mi_gen_params, scheduler), o
                                             offsetof(mi_gen_params, control_adapter), offsetof(mi_gen_params, reference_images),
                                             offsetof(mi_gen_params, vision_images), offsetof(mi_gen_params, vision_start),
                                             offsetof(mi_gen_params, snapref_adapter), offsetof(mi_gen_params, snapref_character_strength),
-                                            sizeof(mi_gen_params)};
+                                            offsetof(mi_gen_params, step_cache_full_interval), sizeof(mi_gen_params)};
 // Output structs that grew: mi_timings (0.1.0: 104 bytes, 1.0.0: 128), mi_probe_info (0.2.0: 576 bytes).
 constexpr std::size_t kTimingsSizes[] = {offsetof(mi_timings, vae_encoder_load_s), offsetof(mi_timings, lora_load_s),
                                          sizeof(mi_timings)};
@@ -553,10 +557,10 @@ static_assert(kProbeInfoSizes[0] == 576, "the 0.2.0 mi_probe_info");
 static_assert(kEngineParamsSizes[1] == 120 && kGenParamsSizes[1] == 240, "the first 0.2.0 layouts");
 static_assert(kGenParamsSizes[2] == 320 && kGenParamsSizes[3] == 376 && kGenParamsSizes[4] == 408 && kGenParamsSizes[5] == 448,
               "the 1.0.0, 2.0.0, 2.1.0 and first vision mi_gen_params");
-// The component structs (2.1): one size each so far.
+// The component structs (2.1): only mi_run_params has grown.
 constexpr std::size_t kSessionParamsSize = sizeof(mi_session_params);
 constexpr std::size_t kTextParamsSize = sizeof(mi_text_params);
-constexpr std::size_t kRunParamsSize = sizeof(mi_run_params);
+constexpr std::size_t kRunParamsSizes[] = {offsetof(mi_run_params, step_cache_full_interval), sizeof(mi_run_params)};
 constexpr std::size_t kStepParamsSize = sizeof(mi_step_params);
 
 thread_local std::string t_last_error;
@@ -663,6 +667,7 @@ void check_reserved(const mi_gen_params& p) {
   check_reserved(p._reserved5, "mi_gen_params._reserved5");
   check_reserved(p._reserved6, "mi_gen_params._reserved6");
   check_reserved(p._reserved8, "mi_gen_params._reserved8");
+  check_reserved(p._reserved9, "mi_gen_params._reserved9");
 }
 
 // Versioned structs: `known` lists every size the struct has had (ABI 1: it only grows at the end).
@@ -920,7 +925,7 @@ uint32_t mi_capabilities(void) {
          MI_CAP_TE_HOST_PIN | MI_CAP_PROGRESS_FRACTION | MI_CAP_INSPECT |
          MI_CAP_COMPONENTS | MI_CAP_REFERENCE_IMAGES | MI_CAP_CHECK | MI_CAP_VISION_REFERENCES |
          MI_CAP_VISION_GUIDANCE | MI_CAP_BF16_FAST | MI_CAP_MINI_ENCODER | MI_CAP_SNAPREF | MI_CAP_SNAPREF_MIX |
-         MI_CAP_MODEL_CACHE;
+         MI_CAP_MODEL_CACHE | MI_CAP_STEP_CACHE_FULL_INTERVAL;
 }
 
 mi_status mi_probe(mi_probe_info* info) {
@@ -1702,7 +1707,7 @@ void mi_conditioning_free(mi_conditioning* c) { delete c; }
 mi_status mi_run_params_init(mi_run_params* params, size_t struct_size) {
   return guarded([&] {
     require(params, "params");
-    check_size(struct_size, sizeof(mi_run_params), "mi_run_params");
+    check_size(struct_size, kRunParamsSizes, "mi_run_params");
     init_prefix(params, run_params_defaults(), struct_size);
     return MI_OK;
   });
@@ -1712,8 +1717,7 @@ mi_status mi_run_begin(mi_engine* engine, const mi_run_params* params) {
   return guarded([&] {
     require(engine, "engine");
     require(params, "params");
-    const mi_run_params p =
-        read_input<mi_run_params>(params, std::span(&kRunParamsSize, 1), run_params_defaults, "mi_run_params");
+    const mi_run_params p = read_input<mi_run_params>(params, kRunParamsSizes, run_params_defaults, "mi_run_params");
     const SessionRef session(engine->session);
     session->begin_run(p);
     return MI_OK;

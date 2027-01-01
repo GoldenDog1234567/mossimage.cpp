@@ -133,6 +133,7 @@ struct RunSpec {
   ResizeMode control_resize = ResizeMode::kCrop;
   accel::StepCacheKind step_cache = accel::StepCacheKind::kOff;
   double step_cache_threshold = 0;  // (0, 1], required with the step cache on
+  int step_cache_full_interval = 0;
 };
 
 struct RunInfo {

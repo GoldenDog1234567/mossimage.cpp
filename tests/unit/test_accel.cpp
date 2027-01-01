@@ -186,13 +186,39 @@ TEST(Accel, OptionalThresholdParamsReportMetadataAndWarnings) {
   EXPECT_EQ(accel::never_engaged_warning(st), "");
 }
 
+TEST(Accel, FullRefreshEveryStepReportsCallsWithoutLossyReuse) {
+  mi::pipeline::Request q;
+  q.accel.step_cache = accel::StepCacheKind::kFbCache;
+  q.accel.step_cache_threshold = 1.0;
+  q.accel.step_cache_full_interval = 1;
+  mi::pipeline::Result r;
+  r.accel.dit_calls = 2;
+  r.accel.step_cache_threshold = 1.0;
+  r.accel.step_cache_diffs.assign(2, std::numeric_limits<double>::quiet_NaN());
+  const auto rep = mi::json::parse("{" + mi::pipeline::report_fields(q, r, "", "") + "}");
+  const auto& a = rep.at("accelerators");
+  EXPECT_FALSE(a.at("lossy").as_bool());
+  EXPECT_EQ(a.at("active").as_string(), "off");
+  EXPECT_EQ(a.at("step_cache_full_interval").as_int(), 1);
+  EXPECT_EQ(a.at("step_cache_calls").as_int(), 2);
+  EXPECT_EQ(accel::base_model_threshold_warning(q.accel, "base"), "");
+  q.accel.cfg_truncation = 0.8;
+  EXPECT_TRUE(q.accel.active(true));
+  EXPECT_EQ(q.accel.describe(true), "cfg_truncation 0.8");
+  q.accel.step_cache_full_interval = 2;
+  EXPECT_TRUE(q.accel.active(false));
+  EXPECT_FALSE(accel::base_model_threshold_warning(q.accel, "base").empty());
+}
+
 TEST(Accel, RequestParametersValidationAndReport) {
   const mi::json::Value doc = mi::json::parse(
-      R"({"prompt": "a cat", "cfg_truncation": 0.75, "step_cache": "fbcache", "step_cache_threshold": 0.04})");
+      R"({"prompt": "a cat", "cfg_truncation": 0.75, "step_cache": "fbcache",
+          "step_cache_threshold": 0.04, "step_cache_full_interval": 3})");
   mi::pipeline::Request q = mi::pipeline::request_from_parameters(doc);
   EXPECT_EQ(q.accel.cfg_truncation, 0.75);
   EXPECT_EQ(q.accel.step_cache, accel::StepCacheKind::kFbCache);
   EXPECT_EQ(q.accel.step_cache_threshold, 0.04);
+  EXPECT_EQ(q.accel.step_cache_full_interval, 3);
   EXPECT_NO_THROW(mi::pipeline::validate(q));
   EXPECT_THROW(mi::pipeline::request_from_parameters(mi::json::parse(R"({"prompt": "a", "step_cache": "teacache"})")),
                std::invalid_argument);
@@ -204,6 +230,7 @@ TEST(Accel, RequestParametersValidationAndReport) {
   // Defaults: off.
   const mi::pipeline::Request plain = mi::pipeline::request_from_parameters(mi::json::parse(R"({"prompt": "a"})"));
   EXPECT_FALSE(plain.accel.active(true));
+  EXPECT_EQ(plain.accel.step_cache_full_interval, 0);
 
   mi::pipeline::Result r;
   r.accel.cfg_truncated_steps = 5;
@@ -213,7 +240,9 @@ TEST(Accel, RequestParametersValidationAndReport) {
   const mi::json::Value rep = mi::json::parse("{" + mi::pipeline::report_fields(q, r, "o.png", "") + "}");
   const mi::json::Value& a = rep.at("accelerators");
   EXPECT_TRUE(a.at("lossy").as_bool());
-  EXPECT_EQ(a.at("active").as_string(), "cfg_truncation 0.75, step_cache fbcache 0.04");
+  EXPECT_EQ(a.at("active").as_string(), "cfg_truncation 0.75, step_cache fbcache 0.04 (full every 3 steps)");
+  EXPECT_EQ(a.at("step_cache_full_interval").as_int(), 3);
+  EXPECT_EQ(rep.at("request").at("step_cache_full_interval").as_int(), 3);
   EXPECT_EQ(a.at("cfg_truncated_steps").as_int(), 5);
   EXPECT_EQ(a.at("step_cache_calls").as_int(), 20);
   EXPECT_EQ(a.at("step_cache_reused").as_int(), 7);
@@ -235,6 +264,7 @@ TEST(Accel, RequestParametersValidationAndReport) {
   EXPECT_TRUE(has(m, "cfg_truncation"));
   EXPECT_TRUE(has(m, "step_cache"));
   EXPECT_TRUE(has(m, "step_cache_threshold"));
+  EXPECT_TRUE(has(m, "step_cache_full_interval"));
   const mi::pipeline::GenerationMetadata m0 = mi::pipeline::generation_metadata(plain, r);
   EXPECT_FALSE(has(m0, "cfg_truncation"));
   EXPECT_FALSE(has(m0, "step_cache"));
@@ -346,6 +376,42 @@ struct FakeDit {
     return out;
   }
 };
+
+TEST(GpuAccel, FullIntervalUsesScheduleStepsAndRefreshesResiduals) {
+  mi::runtime::DeviceArena arena(std::size_t{64} << 20);
+  mi::runtime::StackScope scope(arena);
+  const Tensor cond = arena.alloc_tensor(mi::DType::kBF16, {4, mi::moss_dit::kDim});
+  const std::vector<Row> rows = {{cond, {}}};
+  FakeDit dit{arena, 8};
+  accel::FirstBlockCache cache(arena, 2, 4, 1, 0.1, 3);
+  const auto call = [&](int step, float first, float rest, bool expect_reuse) {
+    cache.set_step(step);
+    bool reused = false;
+    auto result = dit.run(cache, rows, {first}, {rest}, &reused);
+    EXPECT_EQ(reused, expect_reuse) << "step " << step << ", call " << cache.calls();
+    return result.front();
+  };
+  call(0, 0.5f, 1, false);
+  call(0, 0.5f, 1, false);  // a corrector on a full step also runs every block
+  call(1, 0.5f, 2, true);
+  call(2, 1, 2, false);  // a threshold miss does not shift the cadence
+  call(3, 1, 3, false);
+  EXPECT_TRUE(std::isnan(cache.diffs().back()));
+  call(3, 1.0625f, 4, false);
+  EXPECT_EQ(call(4, 1.0625f, 8, true), to_bf16(0.5f + 1.0625f + 4));  // latest full call's rest
+  EXPECT_EQ(cache.diffs().back(), 0);  // and its block-0 reference
+  call(5, 1.0625f, 8, true);
+  call(6, 1.0625f, 8, false);
+  EXPECT_EQ(cache.reused(), 3);
+
+  accel::FirstBlockCache always(arena, 2, 4, 1, 1.0, 1);
+  for (int step = 0; step < 3; ++step) {
+    always.set_step(step);
+    bool reused = true;
+    dit.run(always, rows, {1}, {2}, &reused);
+    EXPECT_FALSE(reused);
+  }
+}
 
 TEST(GpuAccel, FirstBlockCacheDecisionsAndReuse) {
   const std::int64_t video = 8;

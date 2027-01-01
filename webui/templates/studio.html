@@ -221,9 +221,12 @@
           {% endif %}
           {% if caps.accel and 'fbcache' in values.get('step_cache', []) %}
           <label class="check"><input type="checkbox" name="step_cache" id="step_cache" value="fbcache">启用 First-Block Cache</label>
-          <fieldset id="cache-settings" hidden disabled>
+          <fieldset id="cache-settings" class="setting-group" hidden disabled>
             <legend class="sr-only">First-Block Cache 参数</legend>
             {{ number_field('step_cache_threshold', '缓存阈值', '', 0, 1, 'any', '留空使用模型默认值。数值越大越快，也越可能改变画面。', false) }}
+            {% if caps.step_cache_full_interval %}
+            {{ number_field('step_cache_full_interval', '完整重跑间隔（步）', 0, 0, 10000, 1, '0 仅按阈值判断，1 每步重跑。填 3 时，第 1、4、7… 步完整计算并刷新缓存。') }}
+            {% endif %}
           </fieldset>
           {% endif %}
           {% if caps.preview %}

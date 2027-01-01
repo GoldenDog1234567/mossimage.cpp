@@ -121,7 +121,7 @@ int main(void) {
   FIELD(mi_progress, fraction, 40);
   FIELD(mi_progress, eta_seconds, 48);
 
-  SIZE(mi_gen_params, 536);
+  SIZE(mi_gen_params, 544);
   FIELD(mi_gen_params, struct_size, 0);
   FIELD(mi_gen_params, prompt, 8);
   FIELD(mi_gen_params, negative_prompt, 16);
@@ -204,6 +204,8 @@ int main(void) {
   FIELD(mi_gen_params, snapref_mix_roles, 520);
   FIELD(mi_gen_params, snapref_multi_character, 528);
   FIELD(mi_gen_params, _reserved8, 532);
+  FIELD(mi_gen_params, step_cache_full_interval, 536);
+  FIELD(mi_gen_params, _reserved9, 540);
 
   SIZE(mi_reference_image, 24); /* array element without struct_size: frozen */
   FIELD(mi_reference_image, image, 0);
@@ -443,7 +445,7 @@ int main(void) {
   FIELD(mi_run_row, latent, 24);
   FIELD(mi_run_row, _reserved0, 28);
 
-  SIZE(mi_run_params, 208);
+  SIZE(mi_run_params, 216);
   FIELD(mi_run_params, struct_size, 0);
   FIELD(mi_run_params, width, 8);
   FIELD(mi_run_params, height, 12);
@@ -475,6 +477,8 @@ int main(void) {
   FIELD(mi_run_params, step_cache, 192);
   FIELD(mi_run_params, control_resize, 196);
   FIELD(mi_run_params, step_cache_threshold, 200);
+  FIELD(mi_run_params, step_cache_full_interval, 208);
+  FIELD(mi_run_params, _reserved1, 212);
 
   SIZE(mi_run_info, 64);
   FIELD(mi_run_info, struct_size, 0);

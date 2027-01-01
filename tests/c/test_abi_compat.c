@@ -202,6 +202,12 @@ int main(int argc, char** argv) {
     expect(u.p.save_metadata == 1 && u.p.include_prompts == 1, "a 240-byte struct keeps the metadata on");
     u.p.prompt = "a red apple on a wooden table";
     expect(mi_gen_params_validate(&u.p) == MI_OK, "mi_gen_params_validate accepts a 240-byte struct");
+    memset(&u, 0x5a, sizeof u);
+    expect(mi_gen_params_init(&u.p, 536) == MI_OK, "mi_gen_params_init accepts 536");
+    expect(untouched(u.bytes + 536, sizeof u - 536), "mi_gen_params_init writes no byte past 536");
+    u.p.prompt = "a cat";
+    u.p.step_cache = MI_STEP_CACHE_FBCACHE;
+    expect(mi_gen_params_validate(&u.p) == MI_OK, "old FBCache requests ignore the interval past the prefix");
   }
 
   /* A 2.0 program sees every capability it saw: later releases only add bits. */
