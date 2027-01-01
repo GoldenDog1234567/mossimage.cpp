@@ -95,6 +95,7 @@ inline constexpr Name<mi_attention> kAttentionNames[] = {
     {"q8_fp8", MI_ATTENTION_Q8_FP8},
     {"q8_fp8_f32acc", MI_ATTENTION_Q8_FP8_F32ACC},
     {"q8_dp4a", MI_ATTENTION_Q8_DP4A},
+    {"q8_dp4a_guarded", MI_ATTENTION_Q8_DP4A_GUARDED},
 };
 
 // The server's own spellings of mi_direct_io (the pipeline has an optional bool: unset, false, true).

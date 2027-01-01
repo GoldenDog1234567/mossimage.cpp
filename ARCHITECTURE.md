@@ -100,7 +100,9 @@ actual format of each linear through packing, accumulation and rescaling. A sing
 Two caches have different correctness rules. A [CUDA graph](src/models/moss_dit/dit_graph.h) captures
 addresses and arguments. Replaying it requires the same bindings, row lengths, skip sets and kernel route.
 The optional [step cache](src/pipeline/accel/accel.h) intentionally approximates later blocks using the last
-full evaluation. A newly active row or changed control window can invalidate that reuse. Check the
+full evaluation. A newly active row or changed control window can invalidate that reuse. [Guarded Pascal
+attention](docs/sm60.md#guarded-dp4a) selects a kernel by model timestep, even within a solver step. A switch
+requires a different graph key and a fresh full evaluation: block 0 cannot detect stale later-block residuals. Check the
 [disabled path and window boundaries](tests/unit/test_accel.cpp) and the [reported quality settings](src/pipeline/quality_report.h).
 
 ## Image output

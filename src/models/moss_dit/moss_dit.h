@@ -68,6 +68,7 @@
 #include "models/moss_dit/dit_block_quant.h"
 #include "models/moss_dit/dit_graph.h"
 #include "models/moss_dit/dit_weights.h"
+#include "models/moss_dit/dp4a_guard.h"
 #include "models/moss_dit/distill.h"
 #include "runtime/device_arena.h"
 #include "runtime/stream_set.h"
@@ -129,6 +130,8 @@ using LinearInputHook = std::function<void(int block, BlockGemm gemm, const Tens
 class StepCacheHook {
  public:
   virtual ~StepCacheHook() = default;
+  // The rest-of-blocks residual must not cross an attention kernel change.
+  virtual void set_attention(AttentionMode) {}
   virtual void before_blocks(const Tensor& x, std::span<const Row> rows, std::span<const std::int64_t> offsets,
                              std::int64_t video, cudaStream_t stream) = 0;
   virtual bool after_first_block(const Tensor& x, std::span<const Row> rows, std::span<const std::int64_t> offsets,
@@ -182,6 +185,15 @@ struct ComputeConfig {
   bool fp16_2lvl = false;  // near-lossless 2-level FP16 acceleration for bf16 block GEMMs (sm_80+)
   std::int64_t lora_up_rank = 0;  // widest active up_gate B to unpermute for SnapRef prefill
   bool operator==(const ComputeConfig&) const = default;
+
+  AttentionMode forward_attention(float timestep) const {
+    if (attention != AttentionMode::kQ8Dp4aGuarded) return attention;
+    return timestep < static_cast<float>(dp4a_guard_timestep(int4)) ? AttentionMode::kQ8Dp4a : AttentionMode::kExact;
+  }
+  // A lossy reference bank would also affect the guarded high-noise calls.
+  AttentionMode prefill_attention(bool snap) const {
+    return snap || attention == AttentionMode::kQ8Dp4aGuarded ? AttentionMode::kExact : attention;
+  }
 };
 
 // kAuto uses packed inputs with INT4 MMA or Pascal DP4A, else the INT8 GEMMs on unpacked operands.
@@ -471,7 +483,7 @@ class MossDit {
   // latent), the latents' rank. A forward of more than kMaxRunRows joint tokens (dit_block_fused.h) is refused
   // (std::invalid_argument, before any work).
   void forward(const Tensor& latents, float timestep, std::span<const Row> rows, std::span<const Tensor> out,
-               cudaStream_t stream, const BlockHook& hook = {});
+               cudaStream_t stream, const BlockHook& hook = {}, Dp4aGuardStats* guard = nullptr);
 
  private:
   struct Linear {

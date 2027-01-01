@@ -125,6 +125,11 @@ class FirstBlockCache final : public moss_dit::StepCacheHook {
   FirstBlockCache(FirstBlockCache&&) = delete;
   FirstBlockCache& operator=(FirstBlockCache&&) = delete;
 
+  void set_attention(moss_dit::AttentionMode mode) override {
+    if (mode != attention_) invalidate();
+    attention_ = mode;
+  }
+
   void before_blocks(const Tensor& x, std::span<const moss_dit::Row> rows, std::span<const std::int64_t> offsets,
                      std::int64_t video, cudaStream_t stream) override;
   bool after_first_block(const Tensor& x, std::span<const moss_dit::Row> rows, std::span<const std::int64_t> offsets,
@@ -168,6 +173,7 @@ class FirstBlockCache final : public moss_dit::StepCacheHook {
   std::int64_t video_ = 0;  // h * w
   double threshold_ = 0;
   bool per_latent_ = true;
+  moss_dit::AttentionMode attention_ = moss_dit::AttentionMode::kExact;
   std::vector<Slot> slots_;
   std::vector<Slot*> current_;  // the slot of each row of the running call
   double* partials_ = nullptr;  // device, rows * kDiffBlocks * 2

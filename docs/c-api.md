@@ -165,6 +165,7 @@ The caller chooses the tier; the engine runs it or refuses it. The loaded weight
 | `Q8_FP8` (4) | `q8_fp8` |
 | `Q8_FP8_F32ACC` (5) | `q8_fp8_f32acc` |
 | `Q8_DP4A` (6) | `q8_dp4a` — optional Pascal sm_61/62 INT8 Q/K with FP32 softmax and accumulation, CUDA 12 `MOSSINFER_SM60` build only |
+| `Q8_DP4A_GUARDED` (7) | `q8_dp4a_guarded` — same devices, exact reference prefill and high-noise calls, DP4A below the [model timestep cutoff](sm60.md#guarded-dp4a). `quality.dp4a_guard` reports both forward counts. |
 
 What each tier, mode and budget costs and gives: [integration.md, Performance](integration.md#performance).
 

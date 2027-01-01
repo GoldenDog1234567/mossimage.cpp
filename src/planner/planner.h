@@ -81,9 +81,8 @@ enum class DitSource {
 // with any INT4 linear, the Turbo tier; its INT8 / bf16 linears are costed by fraction) or NVFP4 (a file with any NVFP4
 // linear, the Turbo tier on compute capability 12.0; its INT8 keep-list / bf16 linears are costed by fraction).
 enum class Precision { kBf16, kInt8, kInt4, kNvfp4 };
-// Attention kernel of the DiT blocks (moss_dit::AttentionMode, one per attention_q8 variant): exact FA2, or 8-bit
-// (SageAttention-style, lossy).
-enum class AttentionMode { kExact, kQ8Fp16, kQ8Fp16F32Acc, kQ8Fp8, kQ8Fp8F32Acc, kQ8Dp4a };
+// DiT joint attention (moss_dit::AttentionMode). Guarded DP4A uses exact attention at high noise.
+enum class AttentionMode { kExact, kQ8Fp16, kQ8Fp16F32Acc, kQ8Fp8, kQ8Fp8F32Acc, kQ8Dp4a, kQ8Dp4aGuarded };
 // Quality tiers (plan §P6), always the caller's choice: kReference = the DiT's bf16 GEMMs with exact attention; kHigh =
 // the loaded DiT's GEMMs (INT8 or bf16); kTurbo = a 4-bit DiT (INT4 ConvRot or NVFP4). See resolve_tier below.
 enum class Tier { kReference, kHigh, kTurbo };
@@ -98,7 +97,7 @@ const char* residency_name(DitResidency r);
 const char* residency_name(TeResidency r);
 const char* source_name(DitSource s);
 const char* precision_name(Precision p);        // "bf16", "int8", "int4", "nvfp4"
-// "exact", "q8_fp16", "q8_fp16_f32acc", "q8_fp8", "q8_fp8_f32acc", "q8_dp4a" (the report's tokens).
+// The report's attention tokens, including the opt-in Pascal modes q8_dp4a and q8_dp4a_guarded.
 const char* attention_name(AttentionMode a);
 const char* tier_name(Tier t);                  // "reference", "high", "turbo"
 // "reference" / "high" / "turbo"; throws std::invalid_argument (naming the choices) otherwise.

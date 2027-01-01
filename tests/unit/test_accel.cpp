@@ -347,6 +347,46 @@ struct FakeDit {
   }
 };
 
+TEST(Accel, GuardUsesModelTimestepAndProtectsReferenceKeys) {
+  using Mode = mi::moss_dit::AttentionMode;
+  mi::moss_dit::ComputeConfig c;
+  c.quantized = true;
+  c.attention = mi::moss_dit::parse_attention_mode("q8_dp4a_guarded");
+  EXPECT_EQ(c.prefill_attention(false), Mode::kExact);
+  EXPECT_EQ(c.prefill_attention(true), Mode::kExact);
+  EXPECT_EQ(c.forward_attention(850.f), Mode::kExact);
+  EXPECT_EQ(c.forward_attention(849.99f), Mode::kQ8Dp4a);
+  c.int4 = true;
+  EXPECT_EQ(c.forward_attention(100.f), Mode::kExact);
+  EXPECT_EQ(c.forward_attention(99.99f), Mode::kQ8Dp4a);
+  EXPECT_EQ(c.forward_attention(900.f), Mode::kExact);
+  c.attention = Mode::kQ8Dp4a;
+  EXPECT_EQ(c.forward_attention(1000.f), Mode::kQ8Dp4a);
+  EXPECT_EQ(c.prefill_attention(false), Mode::kQ8Dp4a);
+  EXPECT_EQ(c.prefill_attention(true), Mode::kExact);
+  c.attention = Mode::kExact;
+  EXPECT_EQ(c.forward_attention(0.f), Mode::kExact);
+}
+
+TEST(GpuAccel, FirstBlockCacheRefreshesOnAttentionChange) {
+  using Mode = mi::moss_dit::AttentionMode;
+  mi::runtime::DeviceArena arena(std::size_t{64} << 20);
+  mi::runtime::StackScope scope(arena);
+  const Tensor cond = arena.alloc_tensor(mi::DType::kBF16, {4, mi::moss_dit::kDim});
+  accel::FirstBlockCache cache(arena, 2, 4, 1, 0.1);
+  FakeDit dit{arena, 8};
+  const std::vector<Row> rows = {{cond, {}}};
+  for (const auto mode : {Mode::kExact, Mode::kQ8Dp4a, Mode::kExact}) {
+    for (int i = 0; i < 2; ++i) {
+      cache.set_attention(mode);
+      bool reused = false;
+      dit.run(cache, rows, {1}, {mode == Mode::kExact ? 2.f : 3.f}, &reused);
+      EXPECT_EQ(reused, i == 1);
+      EXPECT_EQ(std::isnan(cache.diffs().back()), i == 0);
+    }
+  }
+}
+
 TEST(GpuAccel, FirstBlockCacheDecisionsAndReuse) {
   const std::int64_t video = 8;
   mi::runtime::DeviceArena arena(std::size_t{64} << 20);

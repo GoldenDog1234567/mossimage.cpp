@@ -347,8 +347,8 @@ TEST(CApi, EnumsMapToThePipeline) {
     EXPECT_THROW(mi::api::to_options(e), std::invalid_argument);
   }
   EXPECT_FALSE(mi::api::to_options(engine_defaults()).attention.has_value());
-  const char* attentions[] = {"exact", "q8_fp16", "q8_fp16_f32acc", "q8_fp8", "q8_fp8_f32acc", "q8_dp4a"};
-  for (int i = 1; i <= MI_ATTENTION_Q8_DP4A; ++i) {
+  const char* attentions[] = {"exact", "q8_fp16", "q8_fp16_f32acc", "q8_fp8", "q8_fp8_f32acc", "q8_dp4a", "q8_dp4a_guarded"};
+  for (int i = 1; i <= MI_ATTENTION_Q8_DP4A_GUARDED; ++i) {
     mi_engine_params e = engine_defaults();
     e.attention = static_cast<mi_attention>(i);
     const std::optional<mi::planner::AttentionMode> a = mi::api::to_options(e).attention;
@@ -359,7 +359,7 @@ TEST(CApi, EnumsMapToThePipeline) {
   e.tier = static_cast<mi_tier>(4);
   EXPECT_THROW(mi::api::to_options(e), std::invalid_argument);
   e = engine_defaults();
-  e.attention = static_cast<mi_attention>(MI_ATTENTION_Q8_DP4A + 1);
+  e.attention = static_cast<mi_attention>(MI_ATTENTION_Q8_DP4A_GUARDED + 1);
   EXPECT_THROW(mi::api::to_options(e), std::invalid_argument);
   e = engine_defaults();
   e.lora_strict = 1;
@@ -620,9 +620,9 @@ TEST(CApi, ComponentFiles) {
             std::string::npos)
       << last_error();
   e.tier = MI_TIER_HIGH;
-  e.attention = static_cast<mi_attention>(MI_ATTENTION_Q8_DP4A + 1);
+  e.attention = static_cast<mi_attention>(MI_ATTENTION_Q8_DP4A_GUARDED + 1);
   EXPECT_EQ(mi_engine_create(&e, &engine), MI_ERR_INVALID_ARGUMENT);
-  EXPECT_NE(last_error().find("attention: unknown value 7"), std::string::npos) << last_error();
+  EXPECT_NE(last_error().find("attention: unknown value 8"), std::string::npos) << last_error();
   EXPECT_EQ(engine, nullptr);
 }
 

@@ -278,7 +278,10 @@ class Planner {
                                    fn / (kInt8GemmSpeedup * (in_.caps.nvfp4_native ? kNvfp4SpeedVsInt8 : 1.0)))
                             : static_cast<double>(s_.dit_bytes) * l / bf16_div;
     const double attention = 4.0 * l * keys * dim * s_.dit_blocks;
-    const double attention_speedup = in_.attention == AttentionMode::kExact    ? 1.0
+    // The planner has no model timesteps (component callers may supply any sigma). Charge guarded
+    // attention at the exact rate rather than assuming any particular fraction of DP4A calls.
+    const bool cost_as_exact = in_.attention == AttentionMode::kExact || in_.attention == AttentionMode::kQ8Dp4aGuarded;
+    const double attention_speedup = cost_as_exact                             ? 1.0
                                      : in_.attention == AttentionMode::kQ8Dp4a ? kQ8Dp4aAttentionSpeedup
                                      : in_.attention == AttentionMode::kQ8Fp8  ? kQ8Fp8AttentionSpeedup
                                      : in_.attention == AttentionMode::kQ8Fp16 ? kQ8Fp16AttentionSpeedup
@@ -882,6 +885,7 @@ const char* attention_name(AttentionMode a) {
     case AttentionMode::kQ8Fp8: return "q8_fp8";
     case AttentionMode::kQ8Fp8F32Acc: return "q8_fp8_f32acc";
     case AttentionMode::kQ8Dp4a: return "q8_dp4a";
+    case AttentionMode::kQ8Dp4aGuarded: return "q8_dp4a_guarded";
   }
   return "?";
 }
@@ -907,11 +911,12 @@ Tier parse_tier(std::string_view name) {
 AttentionMode parse_attention(std::string_view name) {
   if (name == "q8") return AttentionMode::kQ8Fp8;
   for (const AttentionMode a : {AttentionMode::kExact, AttentionMode::kQ8Fp16, AttentionMode::kQ8Fp16F32Acc,
-                                AttentionMode::kQ8Fp8, AttentionMode::kQ8Fp8F32Acc, AttentionMode::kQ8Dp4a}) {
+                                AttentionMode::kQ8Fp8, AttentionMode::kQ8Fp8F32Acc, AttentionMode::kQ8Dp4a,
+                                AttentionMode::kQ8Dp4aGuarded}) {
     if (name == attention_name(a)) return a;
   }
   throw std::invalid_argument("attention must be exact, q8 (= q8_fp8), q8_fp16, q8_fp16_f32acc, q8_fp8, "
-                              "q8_fp8_f32acc or q8_dp4a, got \"" + std::string(name) + "\"");
+                              "q8_fp8_f32acc, q8_dp4a or q8_dp4a_guarded, got \"" + std::string(name) + "\"");
 }
 
 TierDecision resolve_tier(Tier requested, std::optional<AttentionMode> attention, Precision precision,
@@ -990,6 +995,7 @@ TierDecision resolve_tier(Tier requested, std::optional<AttentionMode> attention
              (exact_when_no_q8 && !attention && d.attention == AttentionMode::kExact
                   ? " (no default 8-bit attention kernel on this device)"
                   : "");
+  if (d.attention == AttentionMode::kQ8Dp4aGuarded) d.reason += " (exact at high noise, DP4A at low noise)";
   return d;
 }
 

@@ -1054,7 +1054,7 @@ StepReport Session::step(const StepArgs& a) {
     for (int f = 1; f < nf; ++f) several = several || frows[f].latent != frows[0].latent;
     if (!several || R.batched) {
       m.dit->forward(xf, timestep, std::span<const moss_dit::Row>(frows, static_cast<std::size_t>(nf)),
-                     std::span<const Tensor>(fouts, static_cast<std::size_t>(nf)), stream);
+                     std::span<const Tensor>(fouts, static_cast<std::size_t>(nf)), stream, {}, &R.result.quality.dp4a_guard);
     } else {
       for (int l = 0; l < R.latents; ++l) {
         moss_dit::Row lrows[kMaxSessionRows];
@@ -1068,7 +1068,7 @@ StepReport Session::step(const StepArgs& a) {
         }
         if (nl == 0) continue;
         m.dit->forward(xf, timestep, std::span<const moss_dit::Row>(lrows, static_cast<std::size_t>(nl)),
-                       std::span<const Tensor>(louts, static_cast<std::size_t>(nl)), stream);
+                       std::span<const Tensor>(louts, static_cast<std::size_t>(nl)), stream, {}, &R.result.quality.dp4a_guard);
       }
     }
     if (guided) {

@@ -1340,8 +1340,8 @@ std::size_t MossDit::prefill_workspace_bytes(std::int64_t ref_tokens, BlockPath 
               snap_images > 0 ? kBigCols : config.quantized ? quant_big_cols(ref_tokens, none, config.bf16_up_gate, route, nvfp4_cols(config))
                                : big_cols(path, ref_tokens, none, route));
   if (config.quantized) {
-    quant_buffers(plan, config, ref_tokens, snap_images > 0 ? 0 : q8_attention_workspace_bytes(ref_tokens, none, config.attention),
-                  nullptr, snap_images > 0);
+    const auto mode = config.prefill_attention(snap_images > 0);
+    quant_buffers(plan, config, ref_tokens, q8_attention_workspace_bytes(ref_tokens, none, mode), nullptr, snap_images > 0);
   }
   TimeScratch{plan};
   return plan.total();
@@ -1458,7 +1458,7 @@ void MossDit::run_block(int bi, const Block& b, const Activations& a, const Run&
 }
 
 void MossDit::forward(const Tensor& latents, float timestep, std::span<const Row> rows, std::span<const Tensor> out,
-                      cudaStream_t stream, const BlockHook& hook) {
+                      cudaStream_t stream, const BlockHook& hook, Dp4aGuardStats* guard) {
   check_device(latents, DType::kF32, "latents");
   // [128, h, w], or a latent batch [L, 128, h, w].
   const bool batched = latents.rank == 4;
@@ -1528,6 +1528,8 @@ void MossDit::forward(const Tensor& latents, float timestep, std::span<const Row
   Activations a(plan, total, total, static_cast<std::int64_t>(rows.size()), true,
                 forward_big_cols(hw, lengths, path_, config_, route, snapref_ != nullptr), ref_tokens);
   // Quantized blocks: per-token activation scales and the 8-bit attention workspace (workspace_bytes' order).
+  // Reserve the same layout on both sides of the guard. The exact route uses Activations' LSE.
+  const AttentionMode mode = config_.forward_attention(timestep);
   QuantBlockBuffers qa;
   if (quantized) {
     const auto q8_bytes = forward_q8_bytes(hw, lengths, config_.attention, ref_tokens, snapref_ != nullptr);
@@ -1663,9 +1665,9 @@ void MossDit::forward(const Tensor& latents, float timestep, std::span<const Row
       const auto row = snapref_ != nullptr ? static_cast<std::size_t>(std::lower_bound(off.begin(), off.end(), run.t0) - off.begin()) : 0;
       if (snapref_ != nullptr && (!rows[row].negative || snapref_->fidelity < 1.0f)) {
         run_snapref_block(b, fused, run, qa, qkv_gemm, snapref_->draw[bi], *snap_work, snapref_->adapter.scale(),
-                          snapref_, bi, hw, rows[row].negative, config_.attention, s);
+                          snapref_, bi, hw, rows[row].negative, mode, s);
       } else if (quantized) {
-        run_block_quant(b, qa, run, qkv_gemm, route, config_.attention, s, bi);
+        run_block_quant(b, qa, run, qkv_gemm, route, mode, s, bi);
       } else if (path_ == BlockPath::kOpByOp) {
         run_block(bi, b, a, run, s);
       } else {
@@ -1676,7 +1678,7 @@ void MossDit::forward(const Tensor& latents, float timestep, std::span<const Row
   StepGraphKey key;
   bool use_graphs = false;
   // attention_q8's debug checks synchronize the stream: never inside a capture.
-  const bool capturable = !(config_.attention != AttentionMode::kExact && varlen_debug_checks());
+  const bool capturable = !(mode != AttentionMode::kExact && varlen_debug_checks());
   // A forward with references runs eagerly (its slot copies are outside the captured blocks).
   if (path_ == BlockPath::kFusedGraphs && !graphs_paused_ && !blocks_->residency().streamed() && stream != nullptr &&
       capturable && ref_tokens == 0 && snapref_ == nullptr) {
@@ -1696,7 +1698,7 @@ void MossDit::forward(const Tensor& latents, float timestep, std::span<const Row
       key.addresses.push_back(qa.nvfp4_scratch);
     }
     // The block variant, and the LoRA side branches' generation (their set of active sites changes the kernels).
-    key.variant = quantized ? 1 + static_cast<std::uint64_t>(config_.attention) : 0;
+    key.variant = quantized ? 1 + static_cast<std::uint64_t>(mode) : 0;
     if (config_.fp16_2lvl) key.variant |= std::uint64_t{1} << 6;
     if (config_.int4_via_int8) key.variant |= std::uint64_t{1} << 7;
     if (qa.lora != nullptr) key.variant |= qa.lora->generation() << 8;
@@ -1710,7 +1712,10 @@ void MossDit::forward(const Tensor& latents, float timestep, std::span<const Row
   }
 
   // Step caching (StepCacheHook): a reuse after block 0 ends the loop and the streaming pass there.
-  if (step_cache_ != nullptr) step_cache_->before_blocks(a.x, rows, off, hw, stream);
+  if (step_cache_ != nullptr) {
+    step_cache_->set_attention(mode);
+    step_cache_->before_blocks(a.x, rows, off, hw, stream);
+  }
   bool reused = false;
   for (int bi = 0; bi < kLayers && !reused; ++bi) {
     if (cancel_ != nullptr) {
@@ -1762,6 +1767,10 @@ void MossDit::forward(const Tensor& latents, float timestep, std::span<const Row
     linear(proj, yv, final_linear_, stream);
     tokens_to_latent(proj, out[r], stream);
   }
+  if (guard != nullptr && config_.attention == AttentionMode::kQ8Dp4aGuarded) {
+    if (mode == AttentionMode::kExact) ++guard->exact_calls;
+    else ++guard->dp4a_calls;
+  }
 }
 
 void MossDit::prefill_references(std::span<const Tensor> latents, const RefKv& out, cudaStream_t stream,
@@ -1794,11 +1803,10 @@ void MossDit::prefill_references(std::span<const Tensor> latents, const RefKv& o
   Activations a(plan, total, total, snap != nullptr ? static_cast<std::int64_t>(latents.size()) : 1, true,
                 snap != nullptr ? kBigCols : quantized ? quant_big_cols(total, none, config_.bf16_up_gate, route, nvfp4_cols(config_))
                           : big_cols(path_, total, none, route));
+  const AttentionMode mode = config_.prefill_attention(snap != nullptr);
   QuantBlockBuffers qa;
   if (quantized) {
-    // SnapRef prefill always runs exact attention, independently of the draw mode.
-    qa = quant_buffers(plan, config_, total, snap != nullptr ? 0 : q8_attention_workspace_bytes(total, none, config_.attention),
-                       lora_, snap != nullptr);
+    qa = quant_buffers(plan, config_, total, q8_attention_workspace_bytes(total, none, mode), lora_, snap != nullptr);
   }
   std::optional<SnapWork> snap_work;
   void* snap_read = nullptr;
@@ -1880,7 +1888,7 @@ void MossDit::prefill_references(std::span<const Tensor> latents, const RefKv& o
       run_snapref_block(b, fused, tap, qa, qkv_gemm, layer, *snap_work, snap->scale(), nullptr, bi, 0, false,
                         AttentionMode::kExact, stream);
     } else if (quantized) {
-      run_block_quant(b, qa, tap, qkv_gemm, route, config_.attention, stream, bi);
+      run_block_quant(b, qa, tap, qkv_gemm, route, mode, stream, bi);
     } else if (path_ == BlockPath::kOpByOp) {
       run_block(bi, b, a, tap, stream);
     } else {

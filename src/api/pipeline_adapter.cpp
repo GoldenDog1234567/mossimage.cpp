@@ -133,6 +133,7 @@ std::optional<planner::AttentionMode> to_attention(mi_attention a) {
     case MI_ATTENTION_Q8_FP8: return A::kQ8Fp8;
     case MI_ATTENTION_Q8_FP8_F32ACC: return A::kQ8Fp8F32Acc;
     case MI_ATTENTION_Q8_DP4A: return A::kQ8Dp4a;
+    case MI_ATTENTION_Q8_DP4A_GUARDED: return A::kQ8Dp4aGuarded;
     case MI_ATTENTION_MAX_ENUM: break;
   }
   unknown("attention", static_cast<int>(a));
@@ -191,6 +192,7 @@ mi_attention from_attention(planner::AttentionMode a) {
     case planner::AttentionMode::kQ8Fp8: return MI_ATTENTION_Q8_FP8;
     case planner::AttentionMode::kQ8Fp8F32Acc: return MI_ATTENTION_Q8_FP8_F32ACC;
     case planner::AttentionMode::kQ8Dp4a: return MI_ATTENTION_Q8_DP4A;
+    case planner::AttentionMode::kQ8Dp4aGuarded: return MI_ATTENTION_Q8_DP4A_GUARDED;
   }
   return MI_ATTENTION_DEFAULT;
 }
