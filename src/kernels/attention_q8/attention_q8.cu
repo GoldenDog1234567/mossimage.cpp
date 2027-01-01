@@ -55,15 +55,16 @@ Layout layout(Variant var, std::int64_t total_q, std::int64_t total_k, int batch
     at += align_up(bytes);
     return off;
   };
-  l.q_i8 = take(n(total_q) * n(heads) * kHeadDim);
-  l.k_i8 = take(n(total_k) * n(kv_heads) * kHeadDim);
   if (var == Variant::kInt8Dp4a) {
-    l.q_scale = take(n(total_q) * n(heads) * sizeof(float));
+    // Two signed bytes per K element. Q is packed directly into registers by its only reader.
+    l.k_i8 = take(n(total_k) * n(kv_heads) * kHeadDim * 2);
     l.k_scale = take(n(total_k) * n(kv_heads) * sizeof(float));
     l.k_mean = take(n(batch) * n(kv_heads) * kHeadDim * sizeof(float));
     l.total = at;
     return l;
   }
+  l.q_i8 = take(n(total_q) * n(heads) * kHeadDim);
+  l.k_i8 = take(n(total_k) * n(kv_heads) * kHeadDim);
   l.padded_k = (total_k + std::int64_t{kCtaK} * batch + kCtaK - 1) / kCtaK * kCtaK;
   l.q_blocks = (max_seqlen + kCtaQ - 1) / kCtaQ * (kCtaQ / warp_q(var));
   l.k_blocks = (max_seqlen + kCtaK - 1) / kCtaK;
@@ -348,9 +349,7 @@ void attention_q8(const Options& o, const Tensor& q, const Tensor& k, const Tens
   pp.heads = static_cast<int>(heads);
   pp.kv_heads = static_cast<int>(kv_heads);
   pp.max_seqlen = max_seqlen;
-  pp.q_i8 = reinterpret_cast<std::int8_t*>(base + l.q_i8);
   pp.k_i8 = reinterpret_cast<std::int8_t*>(base + l.k_i8);
-  pp.q_scale = reinterpret_cast<float*>(base + l.q_scale);
   pp.k_scale = reinterpret_cast<float*>(base + l.k_scale);
   pp.k_mean = reinterpret_cast<float*>(base + l.k_mean);
 #if MOSSINFER_HAVE_SM60
@@ -359,6 +358,8 @@ void attention_q8(const Options& o, const Tensor& q, const Tensor& k, const Tens
     return;
   }
 #endif
+  pp.q_i8 = reinterpret_cast<std::int8_t*>(base + l.q_i8);
+  pp.q_scale = reinterpret_cast<float*>(base + l.q_scale);
   pp.warp_q = warp_q(o.variant);
   pp.fp8 = is_fp8(o.variant);
   pp.v_amax = check_v;

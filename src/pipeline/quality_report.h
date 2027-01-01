@@ -47,7 +47,7 @@ struct RunConfig {
 //   "w4a4" kernels::quant4::kInt4NumericsVersion: when the DiT is INT4 (W4A4);
 //   "nvfp4" kernels::nvfp4::kNvfp4NumericsVersion: when the DiT is NVFP4;
 //   "te_w4a8" kernels::quant::kGroupedDecodeVersion: when the TE is W4A8;
-//   "attention_q8" attention_q8::kNumericsVersion: when the attention is not exact.
+//   "attention_q8" attention_q8::kDp4aNumericsVersion for Pascal DP4A, kNumericsVersion for other 8-bit modes.
 using EngineNumerics = std::vector<std::pair<std::string, std::uint64_t>>;
 EngineNumerics engine_numerics(const RunConfig& c);  // with the version of the cuBLASLt copy this process uses
 EngineNumerics engine_numerics(const RunConfig& c, std::uint64_t cublaslt_version);  // pure

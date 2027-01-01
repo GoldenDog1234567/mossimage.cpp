@@ -100,6 +100,7 @@ TEST(QualityReport, ReportObject) {
   EXPECT_EQ(v.at("tier").as_string(), "high");
   EXPECT_EQ(v.at("config").at("dit_precision").as_string(), "int8_convrot");
   EXPECT_EQ(v.at("config").at("attention").as_string(), "q8_fp16");
+  EXPECT_EQ(v.at("numerics").at("attention_q8").as_int(), 1);
   EXPECT_EQ(v.at("config").at("te_precision").as_string(), "bf16");
   EXPECT_EQ(v.at("config").at("lora").as_string(), "none");
   EXPECT_EQ(v.at("gpu_arch").as_string(), "sm_89");
@@ -128,6 +129,13 @@ TEST(QualityReport, ReportObject) {
   const mi::json::Value rv = mi::json::parse(quality_report_json(ref));
   EXPECT_EQ(rv.at("tier").as_string(), "reference");
   EXPECT_EQ(rv.at("config").at("attention").as_string(), "exact");
+  EXPECT_EQ(rv.at("numerics").find("attention_q8"), nullptr);
+  QualityReport pascal = r;
+  pascal.gpu_arch = "sm_61";
+  pascal.config.attention = AttentionMode::kQ8Dp4a;
+  const auto pv = mi::json::parse(quality_report_json(pascal));
+  EXPECT_EQ(pv.at("config").at("attention").as_string(), "q8_dp4a");
+  EXPECT_EQ(pv.at("numerics").at("attention_q8").as_int(), 2);
   QualityReport turbo = r;
   turbo.tier = mi::planner::Tier::kTurbo;
   turbo.config = {Precision::kNvfp4, AttentionMode::kQ8Fp8, TePrecision::kW4A8, true};
@@ -136,6 +144,7 @@ TEST(QualityReport, ReportObject) {
   const mi::json::Value tv = mi::json::parse(quality_report_json(turbo));
   EXPECT_EQ(tv.at("tier").as_string(), "turbo");
   EXPECT_EQ(tv.at("config").at("dit_precision").as_string(), "nvfp4");
+  EXPECT_EQ(tv.at("numerics").at("attention_q8").as_int(), 1);
   EXPECT_EQ(tv.at("config").at("te_precision").as_string(), "w4a8");
   EXPECT_EQ(tv.at("config").at("lora").as_string(), "active");
   EXPECT_EQ(tv.at("te").at("bytes").as_int(), 7);

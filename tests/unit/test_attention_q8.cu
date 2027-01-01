@@ -12,6 +12,7 @@
 #include <cuda_bf16.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -288,7 +289,8 @@ struct Tol {
 };
 Tol tolerance(Variant v) {
   switch (v) {
-    case Variant::kInt8Dp4a:
+    // On Pascal the residual-corrected QK error should be small compared to the final BF16 rounding.
+    case Variant::kInt8Dp4a: return {0.999995, 0.003, 0.016};
     case Variant::kInt8Fp16:
     case Variant::kInt8Fp16F32Acc: return {0.9995, 0.035, 0.15};
     case Variant::kInt8Fp8:
@@ -476,6 +478,36 @@ TEST(GpuAttentionQ8, LengthsNotTileMultiplesMatchFp32Reference) {
 // A CFG-shaped pair at the DiT's 24 heads (long sequences: many K tiles, stats chunks and K-scale blocks).
 TEST(GpuAttentionQ8, CfgPairMatchesFp32Reference) { check_against_reference(make_problem(24, 24, {2100, 1500}), 13); }
 
+// Large, non-overlapping channels set the scales. The signal comes from large Q times small K, small Q
+// times large K, or only the small channels on both sides. Dropping any one term makes a head uniform.
+TEST(GpuAttentionQ8, Dp4aPreservesSmallChannels) {
+  constexpr q8::Options o{Variant::kInt8Dp4a};
+  if (!runnable(o.variant)) GTEST_SKIP() << "Pascal sm_61/62 only";
+  const Problem p = make_problem(3, 3, {2});
+  const auto bits = [](float x) { return static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(x) >> 16); };
+  std::vector<std::uint16_t> q(2 * 3 * kDim), k(q.size()), v(q.size());
+  for (int row = 0; row < 2; ++row) {
+    const float sign = row == 0 ? 1.f : -1.f;
+    for (int h = 0; h < 3; ++h) {
+      const int i = (row * 3 + h) * kDim;
+      q[i] = bits(sign * 127.5f);  // positive half-way carry must not wrap the high byte to -128
+      k[i + 1] = bits(sign * 127.5f);
+      if (h == 0) k[i] = bits(sign * 0.0625f);
+      if (h == 1) q[i + 1] = bits(sign * 0.0625f);
+      if (h == 2) {
+        for (int c = 2; c < kDim; ++c) q[i + c] = k[i + c] = bits(sign * 0.25f);
+      }
+      std::fill_n(v.begin() + i, kDim, bits(sign));
+    }
+  }
+  Buffers buf(p);
+  buf.upload(q, k, v);
+  const auto want = reference(p, buf);
+  buf.run(p, o);
+  const auto got = buf.download_out(p);
+  expect_within(measure(got, want, 0, got.size()), o.variant, "small channels");
+}
+
 // Empty sequences in the batch and a max_seqlen above every length (extra CTAs and scale blocks must stay inert).
 TEST(GpuAttentionQ8, EmptySequencesAndOversizedMaxSeqlen) {
   check_against_reference(make_problem(4, 4, {0, 70, 0, 130, 0}), 17, 1000);
@@ -484,17 +516,19 @@ TEST(GpuAttentionQ8, EmptySequencesAndOversizedMaxSeqlen) {
 // GQA: query head h reads KV head h / (heads / kv_heads), as flash_fwd.
 TEST(GpuAttentionQ8, GqaMatchesFp32Reference) { check_against_reference(make_problem(8, 2, {100, 300}), 19); }
 
-// Different Q and K lengths (including a query with no keys), GQA and incomplete 128x32 tiles. Use exactly the
-// reported workspace, not the maximum over all variants. A second graph replay must see the new V values.
+// Different Q and K lengths (including a query with no keys), GQA and incomplete 64x16 tiles. Use exactly the
+// reported workspace, not the maximum over all variants. Replays must see the new K and V values.
 TEST(GpuAttentionQ8, Dp4aCrossAttentionGraph) {
   constexpr q8::Options o{Variant::kInt8Dp4a};
   if (!runnable(o.variant)) GTEST_SKIP() << "Pascal sm_61/62 only";
   const Problem q = make_problem(4, 2, {129, 0, 5, 63, 17});
-  const Problem k = make_problem(4, 2, {33, 3, 0, 11, 161});
-  ASSERT_LT(k.total(), q.total());  // K/V views are shorter than buf's full capacity.
-  Buffers buf(q);
-  buf.fill_random(q, 71);
-  // Constant keys become exactly zero after smoothing. The first sequence should return its mean V.
+  const Problem k = make_problem(4, 2, {33, 3, 0, 11, 513});
+  // Even with GQA there are more K elements than Q: the residual plane cannot be sized from Q.
+  ASSERT_GT(k.total() * k.kv_heads, q.total() * q.heads);
+  Buffers buf(k);
+  buf.fill_random(k, 71);
+  buf.cu.upload(q.cu.data(), q.cu.size() * sizeof(int));
+  // All-zero keys stay zero after smoothing. The first sequence should return its mean V.
   MI_CUDA_CHECK(cudaMemset(buf.k.get(), 0, 33 * k.kv_heads * kDim * sizeof(std::uint16_t)));
   mi::DeviceBuffer offsets(k.cu.size() * sizeof(int));
   offsets.upload(k.cu.data(), offsets.size());
@@ -525,6 +559,12 @@ TEST(GpuAttentionQ8, Dp4aCrossAttentionGraph) {
   expect_within(measure(got, want, 0, got.size()), o.variant, "varlen cross-attention");
   const auto first = got.begin() + q.cu[2] * q.heads * kDim;
   EXPECT_TRUE(std::all_of(first, first + 5 * q.heads * kDim, [](auto x) { return x == 0; }));
+  // Replace the keys, keeping V nonzero so stale packed keys would change the result.
+  MI_CUDA_CHECK(cudaMemsetAsync(buf.k.get(), 0, buf.k.size(), stream));
+  MI_CUDA_CHECK(cudaGraphLaunch(exec, stream));
+  const auto uniform = buf.download_out(q);
+  const auto mean = reference(q, buf, cu_k.ptr<int>(), len);
+  expect_within(measure(uniform, mean, 0, uniform.size()), o.variant, "replay with uniform keys");
   MI_CUDA_CHECK(cudaMemsetAsync(buf.v.get(), 0, buf.v.size(), stream));
   MI_CUDA_CHECK(cudaGraphLaunch(exec, stream));
   const auto zero = buf.download_out(q);

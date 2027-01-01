@@ -2,9 +2,10 @@
 // thu-ml/SageAttention (third_party/sageattention, Apache-2.0) behind plain C++ launchers. Lossy by design: it is an
 // opt-in accelerator, never the exact path (kernels/attention/flash_attention.h is).
 //
-// Pascal sm_61/62 has a separate, explicit kInt8Dp4a path: signed INT8 Q and centered K per (token, head),
-// DP4A with int32 sums, fp32 softmax and weighted sum over the original bf16 V. Its workspace holds only Q/K
-// codes, their per-row fp32 scales and the per-sequence, per-head fp32 K mean. Run QK norm and RoPE separately.
+// Pascal sm_61/62 has a separate, explicit kInt8Dp4a path: signed INT8 Q and centered K plus signed INT8
+// residuals per (token, head), DP4A with int32 sums, fp32 softmax and weighted sum over the original bf16 V.
+// Its workspace holds K codes and residuals, per-row fp32 K scales and the per-sequence, per-head fp32 K
+// center. Q is packed in registers. Run QK norm and RoPE separately.
 //
 // The sm_80+ variants quantize QK^T to INT8: Q per warp of rows (WARP_Q rows of a 128-row CTA tile), K per 64-key block
 // after smoothing (each sequence's per-head mean of K is subtracted first: softmax is invariant to it, and it removes
@@ -74,9 +75,9 @@
 
 namespace mi::attention_q8 {
 
-// Numerics version of every variant (quantization, tiling, accumulation order): bump on any change to the output bits,
-// reported in the quality object's numerics (pipeline/quality_report.h).
+// Bump the affected numerics version on any change to the output bits (pipeline/quality_report.h).
 inline constexpr std::uint32_t kNumericsVersion = 1;
+inline constexpr std::uint32_t kDp4aNumericsVersion = 2;  // residual-corrected QK
 
 enum class Variant { kInt8Fp16, kInt8Fp16F32Acc, kInt8Fp8, kInt8Fp8F32Acc, kInt8Dp4a };
 const char* variant_name(Variant v);  // "int8_fp16", "int8_fp16_f32acc", "int8_fp8", "int8_fp8_f32acc", "int8_dp4a"

@@ -66,7 +66,10 @@ EngineNumerics engine_numerics(const RunConfig& c, std::uint64_t cublaslt_versio
   if (c.dit == Precision::kInt4) n.emplace_back("w4a4", kernels::quant4::kInt4NumericsVersion);
   if (c.dit == Precision::kNvfp4) n.emplace_back("nvfp4", kernels::nvfp4::kNvfp4NumericsVersion);
   if (c.te == TePrecision::kW4A8) n.emplace_back("te_w4a8", kernels::quant::kGroupedDecodeVersion);
-  if (planner::is_q8(c.attention)) n.emplace_back("attention_q8", attention_q8::kNumericsVersion);
+  if (planner::is_q8(c.attention)) {
+    const bool dp4a = c.attention == planner::AttentionMode::kQ8Dp4a;
+    n.emplace_back("attention_q8", dp4a ? attention_q8::kDp4aNumericsVersion : attention_q8::kNumericsVersion);
+  }
   std::sort(n.begin(), n.end());
   return n;
 }

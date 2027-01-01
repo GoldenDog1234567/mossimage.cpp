@@ -62,8 +62,8 @@ constexpr double kFp16TwoLevelSpeedup = 1.85;
 constexpr double kQ8Fp8AttentionSpeedup = 1.9;
 constexpr double kQ8Fp16AttentionSpeedup = 1.5;
 constexpr double kQ8F32AccAttentionSpeedup = 1.3;
-// Pascal sm_61: ~2x at 5447 + 4810 tokens including the Q/K pre-pass (P104-100 and GTX 1050 Ti).
-constexpr double kQ8Dp4aAttentionSpeedup = 2.0;
+// Pascal sm_61: ~1.27x at 5447 + 4810 tokens including K centering and all four DP4A terms on both cards.
+constexpr double kQ8Dp4aAttentionSpeedup = 1.27;
 
 std::string gib(std::size_t bytes) {
   char buf[32];
